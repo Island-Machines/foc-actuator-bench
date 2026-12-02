@@ -28,7 +28,7 @@ The **Simulation model** tab measures these values on the bench and exports them
 
 All values are at the actuator's **output**, after the gearbox, in SI units: N·m, rad/s, kg·m²,
 N·m per rad/s, rad and N·m/rad. The field names are MuJoCo's where MuJoCo has the value, and match
-[Isla Studio](https://github.com/Island-Machines/isla-studio)'s `robot.json`.
+[Isla Studio](https://github.com/Isla-Technologies/isla-studio)'s `robot.json`.
 
 What the values mean to a simulator:
 
