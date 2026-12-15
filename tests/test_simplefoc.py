@@ -260,3 +260,38 @@ def test_friction_test(rig_factory):
     assert status.success, status.message
     assert status.result["coulomb_Nm"] == pytest.approx(0.3, rel=0.15)
     assert status.result["viscous_Nms_per_rad"] == pytest.approx(0.05, rel=0.2)
+
+
+def test_change_mode_avoids_target_unit_spike():
+    from actuator_bench.backends.simulator import SimulatedODrive
+
+    actuator = SimActuator(scenario="free")
+    board = SimulatedSimpleFOCBoard(SimulatedODrive(actuator))
+    link = CommanderLink("SIM-CHANGE-MODE", 115200, timeout=0.05, boot_wait_s=0.1,
+                         opener=lambda *_: board, kind="simulator")
+    link.connect()
+    motor = SimpleFOCMotor(link)
+    sent = []
+    orig_query = motor._query
+
+    def spy_query(commands):
+        sent.append(list(commands))
+        return orig_query(commands)
+
+    motor._query = spy_query
+    try:
+        motor.read_info()
+        motor.arm(ControlMode.VELOCITY, vel_limit=20.0, current_lim=5.0)
+        sent.clear()
+        motor.change_mode(ControlMode.TORQUE)
+        assert sent[-1] == ["M0", "MC0"]
+        sent.clear()
+        motor.change_mode(ControlMode.POSITION)
+        # Position transition pauses outputs before setting MC2 and matching angle target
+        assert sent[-1][0] == "ME0" and sent[-1][1] == "MC2" and sent[-1][-1] == "ME1"
+        sent.clear()
+        motor.change_mode(ControlMode.TORQUE)
+        assert sent[-1] == ["ME0", "MC0", "M0", "ME1"]
+    finally:
+        motor.disarm()
+        motor.close()

@@ -429,8 +429,20 @@ class SimpleFOCMotor(MotorController):
         self._enabled = True
 
     def change_mode(self, mode: ControlMode, *, torque_mode_vel_limit: bool = True) -> None:
-        self._query(self._set_mode_commands(mode))
-        self._motion = MOTION_CODES[mode]
+        if mode not in MOTION_CODES:
+            raise ArmError(f"The {self.name} can't run in {mode.name.lower()} mode from this app.")
+        code = MOTION_CODES[mode]
+        if not self._enabled or self._motion == code:
+            self._query(self._set_mode_commands(mode))
+        elif mode == ControlMode.POSITION or self._motion == MOTION_CODES[ControlMode.POSITION]:
+            # Pause outputs across position <-> torque/velocity transitions so a stale target
+            # is never interpreted in the new mode's units between MC and M commands.
+            target = self._angle_now() if mode == ControlMode.POSITION else 0.0
+            self._query([f"{self.m}E0", f"{self.m}C{code}", f"{self.m}{format_number(target)}", f"{self.m}E1"])
+        else:
+            # Velocity <-> torque: zero target first so a speed setpoint is never briefly read as amps.
+            self._query([f"{self.m}0", f"{self.m}C{code}"])
+        self._motion = code
 
     def set_limits(self, *, vel_limit: float, current_lim: float) -> None:
         self._query([f"{self.m}LC{format_number(self._current(abs(current_lim)))}",

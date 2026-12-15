@@ -101,7 +101,7 @@
     "Set your board's pins in the CONFIGURE block (see docs/simplefoc.md), then set BOARD_PINS_CHECKED to 1."
 #endif
 
-#define FIRMWARE_VERSION "1.0"
+#define FIRMWARE_VERSION "1.1"
 
 // Faults reported by BS (same bits as the app's controllers/simplefoc.py).
 #define FAULT_WATCHDOG 0x01
@@ -133,12 +133,16 @@ Commander command = Commander(Serial);
 const float SENSE_RANGE_A = 1.65f / (SHUNT_OHM * AMP_GAIN);
 const float MAX_CURRENT = min((float)HARD_CURRENT_LIMIT, 0.9f * SENSE_RANGE_A);
 
+bool current_sense_ready = false;
+bool current_sense_aligned = false;
 uint8_t faults = 0;
 uint32_t watchdog_ms = 0; // 0 = off
 uint32_t last_feed_ms = 0;
 float overspeed_rad_s = 0.0f; // 0 = off
 uint16_t overspeed_loops = 0;
 uint16_t over_current_loops = 0;
+uint16_t hard_oc_loops = 0;
+uint32_t stall_high_v_since_ms = 0;
 uint32_t velocity_settle_until_ms = 0;
 float vbus = SUPPLY_VOLTAGE;
 float driver_temp = NAN;
@@ -210,7 +214,9 @@ void safety() {
   }
   if (!motor.enabled) {
     over_current_loops = 0;
+    hard_oc_loops = 0;
     overspeed_loops = 0;
+    stall_high_v_since_ms = 0;
     return;
   }
   // Watchdog: allow 500ms grace margin so brief OS/USB serial jitter doesn't trip it
@@ -227,13 +233,40 @@ void safety() {
     overspeed_loops = 0;
   }
 
-  // Overcurrent: require sustained overcurrent (~20ms) and 1.5x margin to avoid tripping on switching noise
-  if (fabsf(motor.current.q) > 1.5f * MAX_CURRENT) {
+  // Keep current sensing active even in voltage/dc_current modes so safety() is never blind
+  if (motor.torque_controller != TorqueControlType::foc_current &&
+      current_sense_aligned) {
+    DQCurrent_s dq = current_sense.getFOCCurrents(motor.electrical_angle);
+    motor.current.q = motor.LPF_current_q(dq.q);
+    motor.current.d = motor.LPF_current_d(dq.d);
+  }
+
+  // Overcurrent: check full DQ current vector magnitude inside the actual ADC sense range
+  const float over_current_trip =
+      min(1.5f * MAX_CURRENT, 0.98f * SENSE_RANGE_A);
+  const float i_mag = hypotf(motor.current.q, motor.current.d);
+  if (i_mag > over_current_trip) {
     over_current_loops++;
-    if (over_current_loops > 100)
+    if (over_current_loops > 80)
       trip(FAULT_OVER_CURRENT);
   } else {
     over_current_loops = 0;
+  }
+  if (i_mag > max(1.85f, 1.15f * SENSE_RANGE_A)) {
+    hard_oc_loops++;
+    if (hard_oc_loops > 15)
+      trip(FAULT_OVER_CURRENT);
+  } else {
+    hard_oc_loops = 0;
+  }
+  // Low-speed high-voltage stall guard (catches open-loop/voltage-mode locked-rotor stalls)
+  if (fabsf(motor.voltage.q) > 3.5f && fabsf(motor.shaft_velocity) < 5.0f) {
+    if (!stall_high_v_since_ms)
+      stall_high_v_since_ms = now;
+    else if (now - stall_high_v_since_ms > 100)
+      trip(FAULT_OVER_CURRENT);
+  } else {
+    stall_high_v_since_ms = 0;
   }
 
   if (faults)
@@ -335,19 +368,31 @@ void do_bench(char *cmd) {
     faults = check_conditions();
     if (motor.motor_status != FOCMotorStatus::motor_ready)
       faults |= FAULT_START_UP;
+    motor.current.q = 0.0f;
+    motor.current.d = 0.0f;
+    motor.current_sp = 0.0f;
+    motor.voltage.q = 0.0f;
+    motor.voltage.d = 0.0f;
     Serial.println((int)faults);
     break;
   case 'A': {
     motor.disable();
     watchdog_ms = 0;
+    motor.target = 0;
     // Let SimpleFOC determine the sensor direction relative to the phase order.
     // Encoder rotation direction alone is not sufficient for safe commutation.
     motor.sensor_direction = Direction::UNKNOWN;
     motor.zero_electric_angle = NOT_SET;
     SimpleFOCDebug::enable(NULL);
-    motor.linkCurrentSense(nullptr); // avoid double gain inversion in driver_align
+    // Only skip current-sense alignment if it has already succeeded; avoid double gain inversion.
+    motor.linkCurrentSense((current_sense_ready && !current_sense_aligned)
+                               ? &current_sense
+                               : nullptr);
+    motor.enable(); // re-enable gate driver so initFOC() can actually energize the phases
     int ok = motor.initFOC();
-    motor.linkCurrentSense(&current_sense);
+    motor.linkCurrentSense(current_sense_ready ? &current_sense : nullptr);
+    if (ok && current_sense_ready)
+      current_sense_aligned = true;
     SimpleFOCDebug::enable(&Serial);
     motor.disable();
     if (ok)
@@ -411,11 +456,16 @@ void setup() {
   motor.LPF_current_d.Tf = CURRENT_FILTER_TF;
 
   motor.init();
-  current_sense.init();
-  motor.linkCurrentSense(&current_sense);
+  current_sense_ready = current_sense.init() != 0;
+  current_sense_aligned = false;
+  if (current_sense_ready)
+    motor.linkCurrentSense(&current_sense);
   // Determine direction relative to the installed phase sequence during alignment.
   motor.sensor_direction = Direction::UNKNOWN;
-  if (!motor.initFOC())
+  int foc_ok = motor.initFOC();
+  if (foc_ok && current_sense_ready)
+    current_sense_aligned = true;
+  if (!foc_ok)
     faults |= FAULT_START_UP;
   motor.target = 0;
   motor.disable(); // the app switches it on
