@@ -57,6 +57,11 @@ class ODriveAxis(MotorController):
         self._original: dict[str, object] = {}
         self._changed: set[str] = set()
         self._watchdog_on = False
+        self._iq_sign: float = 1.0
+        self._fet_temp_path: str = self.p.fet_temperature
+        self._motor_temp_path: str = self.p.motor_temperature
+        self._torque_vel_limit_path: str = self.p.enable_torque_mode_vel_limit
+        self._probed_compat = False
 
     # --- connection ------------------------------------------------------------------------
     @property
@@ -88,6 +93,34 @@ class ODriveAxis(MotorController):
             result.append(value)
         return result
 
+    def _probe_compat(self) -> None:
+        """Detect ODrive 0.5.1 / MKS XDrive Mini property paths and motor Iq polarity."""
+        if self._probed_compat:
+            return
+        self._probed_compat = True
+        p = self.p
+        (direction, fet_new, fet_old, mtherm_new, mtherm_old,
+         tvel_new, tvel_old) = self.read_optional([
+            p.motor_direction,
+            p.fet_temperature, p.fet_temperature_legacy,
+            p.motor_thermistor_enabled, p.motor_thermistor_enabled_legacy,
+            p.enable_torque_mode_vel_limit, p.enable_current_mode_vel_limit,
+        ])
+        if direction is not None and int(direction) == -1:
+            self._iq_sign = -1.0
+            log.info("ODrive motor.config.direction = -1: aligning Iq sign to mechanical direction")
+        if fet_new is None and fet_old is not None:
+            self._fet_temp_path = p.fet_temperature_legacy
+        if mtherm_new is not None:
+            self.motor_thermistor_enabled = bool(mtherm_new)
+        elif mtherm_old is not None:
+            self.motor_thermistor_enabled = bool(mtherm_old)
+            self._motor_temp_path = p.motor_temperature_legacy
+        else:
+            self.motor_thermistor_enabled = False
+        if tvel_new is None and tvel_old is not None:
+            self._torque_vel_limit_path = p.enable_current_mode_vel_limit
+
     def read_info(self) -> DeviceInfo:
         s = SystemPaths
         ident = self.backend.identity()
@@ -106,8 +139,7 @@ class ODriveAxis(MotorController):
         if not serial and self.backend.kind != "serial":  # ASCII replies truncate long numbers
             (number,) = self.read_optional([s.serial_number])
             serial = f"{int(number):012X}" if number is not None else ""
-        (enabled,) = self.read_optional([self.p.motor_thermistor_enabled])
-        self.motor_thermistor_enabled = bool(enabled)
+        self._probe_compat()
         return DeviceInfo(self.backend.description, self.backend.kind, hardware, firmware, fw, serial or "unknown",
                           controller=self.name, family=self.family, capabilities=self.capabilities)
 
@@ -115,15 +147,16 @@ class ODriveAxis(MotorController):
         iq, iq_set, pos, vel = self.backend.read_many(self.p.fast)
         if iq is None or pos is None or vel is None:
             raise BackendError("incomplete reading")
-        return FastReading(float(iq), _num(iq_set, 0.0), float(pos), float(vel))
+        return FastReading(self._iq_sign * float(iq), self._iq_sign * _num(iq_set, 0.0), float(pos), float(vel))
 
     def read_slow(self) -> SlowReading:
+        self._probe_compat()
         p = self.p
         regs = p.error_registers
-        paths = [SystemPaths.vbus_voltage, SystemPaths.ibus, p.fet_temperature, p.current_state,
+        paths = [SystemPaths.vbus_voltage, SystemPaths.ibus, self._fet_temp_path, p.current_state,
                  SystemPaths.error, *regs.values()]
         if self.motor_thermistor_enabled:
-            paths.append(p.motor_temperature)
+            paths.append(self._motor_temp_path)
         values = self.read_optional(paths)
         vbus, ibus, fet, state, system_error = values[:5]
         raw = {"system": int(system_error or 0)}
@@ -139,6 +172,7 @@ class ODriveAxis(MotorController):
         return None if state is None else int(state)
 
     def readiness(self) -> Readiness:
+        self._probe_compat()
         p = self.p
         state, calibrated, ready, kt, current_lim, vel_limit, vel_gain, vbus = self.read_optional([
             p.current_state, p.motor_is_calibrated, p.encoder_is_ready, p.torque_constant,
@@ -186,8 +220,13 @@ class ODriveAxis(MotorController):
         raise BackendError("the ODrive's torque_constant couldn't be read")
 
     # --- configuration we may change ---------------------------------------------------------
+    def _restorable_paths(self) -> list[str]:
+        return [self._torque_vel_limit_path if path == self.p.enable_torque_mode_vel_limit else path
+                for path in self.p.restorable]
+
     def remember_config(self) -> None:
-        paths = self.p.restorable
+        self._probe_compat()
+        paths = self._restorable_paths()
         self._original = {p: v for p, v in zip(paths, self.read_optional(paths)) if v is not None}
         self._changed.clear()
 
@@ -205,7 +244,7 @@ class ODriveAxis(MotorController):
 
     def restore_config(self) -> None:
         """Put back every setting this session changed (runtime only, nothing is saved)."""
-        changed = [p for p in self.p.restorable if p in self._changed]
+        changed = [p for p in self._restorable_paths() if p in self._changed]
         if not changed:
             return
         for path in changed:
@@ -248,7 +287,7 @@ class ODriveAxis(MotorController):
         self._prepare_inputs(mode)
         self._set(p.vel_limit, float(vel_limit))
         self._try_set(p.torque_lim, float(current_lim) * self._kt())
-        self._try_set(p.enable_torque_mode_vel_limit, bool(torque_mode_vel_limit))
+        self._try_set(self._torque_vel_limit_path, bool(torque_mode_vel_limit))
         self._set(p.input_mode, int(InputMode.PASSTHROUGH))
         self._set(p.control_mode, int(mode))
         if watchdog_timeout:
@@ -283,7 +322,7 @@ class ODriveAxis(MotorController):
 
     def change_mode(self, mode: ControlMode, *, torque_mode_vel_limit: bool = True) -> None:
         self._prepare_inputs(mode)
-        self._try_set(self.p.enable_torque_mode_vel_limit, bool(torque_mode_vel_limit))
+        self._try_set(self._torque_vel_limit_path, bool(torque_mode_vel_limit))
         self._set(self.p.control_mode, int(mode))
 
     def set_limits(self, *, vel_limit: float, current_lim: float) -> None:
