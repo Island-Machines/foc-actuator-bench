@@ -27,8 +27,9 @@ The **Simulation model** tab measures these values on the bench and exports them
 | Gearbox stiffness | `stiffness` | Backlash test | | |
 
 All values are at the actuator's **output**, after the gearbox, in SI units: N·m, rad/s, kg·m²,
-N·m per rad/s, rad and N·m/rad. The field names are MuJoCo's where MuJoCo has the value, and match
-[Isla Studio](https://github.com/Island-Machines/isla-studio)'s `robot.json`.
+N·m per rad/s, rad and N·m/rad. The field names are MuJoCo's where MuJoCo has the value. In
+[Island Studio](https://github.com/Island-Machines/island-studio), `armature`, `damping` and
+`frictionloss` go into a robot profile's `hardware.json`.
 
 What the values mean to a simulator:
 
@@ -113,8 +114,10 @@ target 360° further on, and check that the marks line up after one output turn.
 ## Calibration (torque per amp)
 
 The existing **Calibration** tab: a rigid arm of known length, two or three known weights, slow
-sweeps through horizontal. See the [README](../README.md#3--measure). It measures the real output
-torque per amp, which includes the gearbox's losses and any error in the motor's datasheet KV.
+sweeps through horizontal. See the [README](../README.md#3--measure). It measures the torque per amp
+at the output, with any error in the motor's datasheet KV corrected. The up and down sweeps are
+averaged, so gearbox friction cancels out. The result also shows the torque per amp while lifting,
+which is what the output delivers when it pushes.
 
 **For a robot:** use weights heavy enough to reach a good share of the robot's working torque. A
 calibration with 1 kg on a 0.3 m arm (3 N·m) says nothing about how the actuator behaves at 40 N·m.
@@ -275,8 +278,8 @@ The table lists every value, its result and where it came from:
 - **○ not measured**: no test has run yet.
 
 **Export simulation model…** saves a JSON file. Its `actuator_type` block holds only measured
-values, so it never replaces a simulator's numbers with guesses; it can be pasted into an actuator
-type in Isla Studio's `robot.json`. **Copy actuator_type for Isla Studio** copies just that block.
+values, so it never replaces a simulator's numbers with guesses. **Copy actuator_type** copies just
+that block.
 
 The file also holds:
 
@@ -292,6 +295,10 @@ The file also holds:
   few percent accuracy at the loads it was done with. At much higher currents motors saturate, so
   the real peak torque can be lower than the calculation; only a calibration with heavy weights, or
   a load cell, shows this.
+- **`torque_constant` and `peak_torque` are before gearbox friction.** `frictionloss` and `damping` are
+  measured without a load, but some gearboxes rub harder as the load grows. Luma-1's 36:1 cycloidal
+  actuator makes 65.5 N·m at 22 A by calibration, and about 41 N·m of it reaches the output. For such a
+  gearbox, limit the simulated joint to the torque per amp while lifting × the peak current.
 - **The no-load and corner speed depend on the driver.** ODrive firmware 0.5.x gives the motor at
   most 80 % of the voltage space-vector modulation could. A SimpleFOC board gives at most its
   `voltage_limit`, and 1/√3 of the supply with space-vector modulation (1/2 with sine). The export

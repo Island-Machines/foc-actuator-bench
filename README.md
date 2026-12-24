@@ -5,8 +5,8 @@ Bench-test an actuator driven by a FOC motor controller: an **ODrive V3.6** or a
 automated **stall (peak torque)** and **holding torque** tests. Then measure everything a **robot
 simulator** needs to know about it: friction, rotor inertia, no-load and corner speed, backlash,
 gearbox stiffness and continuous current, exported in one file. Keep a profile per actuator, each on
-its own controller, and export one model each. Runs on **macOS** (Apple Silicon and Intel) and
-**Windows**. Includes a simulator of both controllers, so you can try everything without hardware.
+its own controller, and export one model each. Runs on **Windows**,
+**macOS** (Apple Silicon and Intel) and **Linux**. Includes a simulator of both controllers, so you can try everything without hardware.
 
 Formerly *ODrive Actuator Bench* and, before that, *ODrive Torque Meter*: settings, profiles and
 the data folder carry over on the first start.
@@ -23,7 +23,7 @@ the data folder carry over on the first start.
 - **Operational torque**: watch and record torque while the actuator runs (motor off, or in torque,
   speed or position control).
 - **Weight calibration**: hang known weights on a lever arm to measure the real torque per amp
-  (corrects gearbox losses and an inexact motor constant).
+  (corrects an inexact motor constant) and how much of it is left after gearbox friction.
 - **Simulation model**: tests that measure what a robot simulator needs, each set up and stopped
   safely by the app, and an export of every value with where it came from. See
   [Measuring an actuator for robot simulation](docs/simulation-model.md).
@@ -47,7 +47,12 @@ After a weight calibration the app uses the measured value instead:
 How accurate is it?
 - Without calibration, expect roughly **±10–20 %** (KV from a datasheet is approximate, and gearbox
   losses are unknown).
-- With the weight calibration, a few percent in steady conditions.
+- With the weight calibration, a few percent for the torque **before gearbox friction**. The calibration
+  averages an up and a down sweep, so friction cancels out.
+- Friction takes its share when the actuator pushes or lifts, and in some gearboxes it grows with the
+  load. Our 36:1 cycloidal actuator makes 65.5 N·m at 22 A by this calibration, but only about 41 N·m
+  of it reaches the output. The calibration result therefore also shows the torque per amp while
+  lifting: that is what the output delivers.
 - At very high currents motors saturate magnetically, so the real peak torque can be somewhat lower
   than the current-based number. Only an external load cell would show that.
 - While the actuator accelerates, part of the torque goes into accelerating the motor and arm.
@@ -95,7 +100,18 @@ needs internet and takes a few minutes. After that, the same command starts the 
 2. **Get the app**: **Code → Download ZIP**, then unzip it.
 3. **Double-click `start_windows.bat`**. The first start installs everything (a few minutes).
 
-No USB driver is needed on either system: the ODrive's built-in USB serial port works out of the
+### Linux
+
+1. **Install Python** 3.10 or newer with its `venv` module. On Ubuntu and Debian:
+   `sudo apt install python3 python3-venv`.
+2. **Allow serial ports** once: `sudo usermod -aG dialout $USER`, then log out and in again.
+3. **Get the app**: **Code → Download ZIP** and unzip it (or `git clone` the repository).
+4. **Start it** from the app folder: `bash start_linux.sh`. The first start installs everything (a few
+   minutes).
+
+### On every system
+
+No USB driver is needed: the ODrive's built-in USB serial port works out of the
 box, as do most USB-serial adapters for SimpleFOC boards (if one doesn't show up, install its maker's
 driver: Silicon Labs for CP210x, WCH for CH340).
 
@@ -121,7 +137,7 @@ The app guides you through three steps: **1 Setup → 2 Connect → 3 Measure**.
 | Motor KV *or* torque constant | KV from the motor's datasheet (rpm per volt), or Kt in N·m/A if you know it. |
 | Pole pairs, phase resistance and inductance | Optional: the No-load speed test uses them when the controller doesn't know them (a SimpleFOC board usually doesn't). |
 | Gear ratio | Motor turns per output turn, e.g. `9` for a 9:1 planetary. `1` for direct drive. |
-| Gearbox efficiency | Leave 100 % if unknown; the weight calibration measures the real value. |
+| Gearbox efficiency | Leave 100 % if unknown; the weight calibration replaces it. |
 | Max motor current | The highest current any test may use (the controller's own limit still applies). |
 | Max output speed | Speed limit at the output for manual control and tests. |
 | Torque unit | N·m, kgf·cm or lbf·in. Files always store N·m. |
@@ -174,8 +190,8 @@ mismatch).
      with a spirit level, then press **Arm is level: set horizontal**.
   3. For each weight, enter it and press **Measure this weight**. The arm sweeps slowly ±10°
      around horizontal; averaging the up and down movement cancels friction.
-  4. Press **Compute calibration**, then **Save to profile**. From then on, torque readings use the
-     calibrated value.
+  4. Press **Compute calibration**. It shows the torque per amp before friction and while lifting. Then
+     **Save to profile**: from then on, torque readings use the value before friction.
   5. Before **Release the arm**, support the arm or remove the weight: it drops when the motor
      switches off.
 
@@ -199,7 +215,7 @@ Each tab explains its setup, and each test stops by itself if the output does wh
 (moves when it should be clamped, sticks when it should turn). Results are kept on the profile.
 **Overview and export** lists every value with where it came from (measured, calculated, from
 Setup, or not measured yet) and exports them as one JSON file for the simulator. For several
-actuators, switch profile in Setup and export each one: one file per actuator for Isla Studio.
+actuators, switch profile in Setup and export each one: one file per actuator.
 
 ![Simulation model overview](docs/images/model-overview.png)
 
@@ -293,8 +309,8 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
 .venv/bin/python -m actuator_bench --sim
 ```
 
-GitHub Actions runs the tests on macOS, Windows and Ubuntu (Python 3.10 and 3.13), and runs the
-launch scripts on a fresh macOS and Windows machine.
+GitHub Actions runs the tests on macOS, Windows and Ubuntu (Python 3.10 and 3.13), and each system's
+launch script once.
 
 Built on the ODrive 0.5.6 documentation: [getting started](https://docs.odriverobotics.com/v/0.5.6/getting-started.html),
 [ASCII protocol](https://docs.odriverobotics.com/v/0.5.6/ascii-protocol.html),

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "foc-actuator-bench"
 version = "0.3.0"
-description = "Bench-test an actuator on a FOC motor controller (ODrive V3.6, SimpleFOC boards): live torque, stall/hold tests, weight calibration, and the friction, inertia, speed, backlash and thermal values a robot simulation needs. Windows and macOS."
+description = "Bench-test an actuator on a FOC motor controller (ODrive V3.6, SimpleFOC boards): live torque, stall/hold tests, weight calibration, and the friction, inertia, speed, backlash and thermal values a robot simulation needs. Windows, macOS and Linux."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

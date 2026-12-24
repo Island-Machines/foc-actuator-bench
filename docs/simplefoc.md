@@ -109,7 +109,7 @@ can do, its current limit and any fault. Then measure as on the ODrive:
 
 Make one profile per actuator, each with its own controller. A profile keeps its calibration and its
 simulation-model results, so you can measure an ODrive actuator one day and a SimpleFOC one the next.
-On **Overview and export**, export each profile's model (one JSON file each) for Isla Studio.
+On **Overview and export**, export each profile's model (one JSON file each).
 
 ## What differs from the ODrive
 
