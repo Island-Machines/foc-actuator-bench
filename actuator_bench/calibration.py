@@ -4,8 +4,9 @@ A lever arm of length r carries a mass m, so gravity applies a known torque m*g*
 when the arm is horizontal. The actuator sweeps the arm slowly up and down through horizontal;
 averaging the current needed going up and going down cancels friction. Repeating this for a few
 masses and fitting a straight line gives K_cal = output torque per amp of Iq, which includes the
-real gear ratio, gearbox losses and the true motor torque constant. The line's offset absorbs the
-arm's own weight.
+real gear ratio and the true motor torque constant, but not the gearbox friction. The line's offset
+absorbs the arm's own weight. To push, the actuator also has to overcome friction (iq_friction_a,
+which grows with the load), so a force gauge reads less than K_cal * Iq.
 """
 
 from __future__ import annotations
@@ -43,8 +44,13 @@ class CalibrationFit:
     points: list[CalibrationPoint]
 
     def implied_efficiency(self, kt_motor: float, gear_ratio: float) -> float:
-        """K_cal divided by the ideal value Kt * N (lumps gearbox losses and Kt error together)."""
+        """K_cal divided by the ideal value Kt * N. Friction cancels in K_cal, so mainly the Kt error."""
         return self.k_out_nm_per_a / (kt_motor * gear_ratio)
+
+    def lifting_k_out(self) -> float:
+        """Output torque per amp while lifting the heaviest weight: what gearbox friction leaves."""
+        p = max(self.points, key=lambda p: p.torque_ref_nm)
+        return p.torque_ref_nm / abs(p.iq_up_a - self.offset_a)
 
     def to_dict(self) -> dict:
         data = asdict(self)

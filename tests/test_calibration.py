@@ -39,6 +39,19 @@ def test_fit_recovers_constant_and_offset():
     assert fit.implied_efficiency(kt_motor=0.0827, gear_ratio=9) == pytest.approx(0.7 / (0.0827 * 9), rel=0.01)
 
 
+@pytest.mark.parametrize("sign", [1, -1])  # either motor direction can be up
+def test_lifting_torque_is_what_friction_leaves(sign):
+    # Friction that grows with the load, as in a cycloidal gearbox: 0.1 A plus 0.05 A per N*m of load.
+    points = []
+    for torque in (0.0, 5.0, 10.0):
+        load, friction = torque / 2.0, 0.1 + 0.05 * torque
+        points.append(CalibrationPoint(torque / (G * 0.2), 0.2, torque, sign * (load + 0.3), friction,
+                                       sign * (load + friction + 0.3), sign * (load - friction + 0.3), 10, 10))
+    fit = fit_calibration(points)
+    assert fit.k_out_nm_per_a == pytest.approx(2.0)          # friction cancels here
+    assert fit.lifting_k_out() == pytest.approx(10.0 / 5.6)  # and not here
+
+
 def test_fit_needs_two_masses():
     p = CalibrationPoint(1.0, 0.3, G * 0.3, 4.0, 0.1, 4.1, 3.9, 10, 10)
     with pytest.raises(ValueError):

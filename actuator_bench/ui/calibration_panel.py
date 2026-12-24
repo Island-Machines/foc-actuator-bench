@@ -49,9 +49,9 @@ class CalibrationPanel(QWidget):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(8)
         root.addWidget(label(
-            "<b>Weight calibration</b> measures the real output torque per amp, which corrects gearbox losses and "
-            "an inexact Kt. You need a rigid arm of known length on the output and two or three known weights "
-            "(for example 0, 0.5 and 1 kg). The arm sweeps slowly ±10° around horizontal for each weight.",
+            "<b>Weight calibration</b> measures the real torque per amp, which corrects an inexact Kt. You need a "
+            "rigid arm of known length on the output and two or three known weights (for example 0, 0.5 and 1 kg). For "
+            "each weight, the arm sweeps slowly ±10° around horizontal: averaging up and down cancels friction.",
             "secondary", wrap=True))
         self.sim_note = label("", "muted", wrap=True)
         root.addWidget(self.sim_note)
@@ -280,9 +280,11 @@ class CalibrationPanel(QWidget):
                 f"(fit R² {fit.r_squared:.5f}, largest deviation {fit.max_residual_nm:.4f} N·m).")
         if self.profile:
             nominal = self.profile.kt_motor * self.profile.gear_ratio
-            text += (f"<br>Nominal Kt × gear ratio = {nominal:.4f} N·m/A, so the actuator delivers "
+            text += (f"<br>Nominal Kt × gear ratio = {nominal:.4f} N·m/A, so this is "
                      f"{fit.implied_efficiency(self.profile.kt_motor, self.profile.gear_ratio) * 100:.1f} % of it "
-                     "(gearbox efficiency and Kt error together).")
+                     "(the error of Kt, and any loss that is the same up and down).")
+        text += (f"<br>Lifting the heaviest weight gave <b>{fit.lifting_k_out():.4f} N·m per amp</b>: friction took "
+                 "the rest. Expect this much when the actuator pushes.")
         if fit.r_squared < 0.995:
             text += "<br>▲ The points don't lie on a straight line; check the arm length, the weights and that the arm was level."
         self.result_text.setText(text)

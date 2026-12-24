@@ -6,7 +6,7 @@ The controller measures current, not torque. Torque is estimated as::
     output torque = motor torque * gear ratio * efficiency
 
 or, after a known-weight calibration, ``output torque = K_cal * Iq`` where K_cal (output N*m per
-amp) already includes the real gear ratio, gearbox losses and any error in Kt.
+amp) already includes the real gear ratio and any error in Kt, but not the gearbox friction.
 """
 
 from __future__ import annotations

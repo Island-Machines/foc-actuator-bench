@@ -209,7 +209,7 @@ class SetupPage(QWidget):
         grid.addWidget(label("leave 100 % if unknown", "muted"), 2, 2, 1, 2)
         grid.addWidget(self._error_label("efficiency_pct"), 3, 1, 1, 3)
         layout.addLayout(grid)
-        layout.addWidget(label("The weight calibration (Measure step) can measure the real gearbox efficiency.", "muted", wrap=True))
+        layout.addWidget(label("The weight calibration (Measure step) replaces this estimate.", "muted", wrap=True))
         self.gear.valueChanged.connect(self._changed)
         self.efficiency.valueChanged.connect(self._changed)
         return frame
