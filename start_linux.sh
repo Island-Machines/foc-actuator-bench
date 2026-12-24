@@ -17,7 +17,8 @@ if [ ! -x .venv/bin/python ]; then
         echo "Python 3.10 or newer is needed (e.g. sudo apt install python3 python3-venv)."
         exit 1
     fi
-    "$PY" -m venv .venv || { echo "Could not create the environment (install python3-venv?)."; exit 1; }
+    # A failed attempt leaves a .venv without pip, which the next run would try to use.
+    "$PY" -m venv .venv || { rm -rf .venv; echo "Could not create the environment. Run: sudo apt install python3-venv, then start again."; exit 1; }
 fi
 
 if ! cmp -s requirements.txt .venv/installed-requirements.txt; then
