@@ -364,8 +364,8 @@ class BacklashPanel(_ModelTestPanel):
         super().__init__(worker, (
             "<b>Backlash and gearbox stiffness</b>: how far the output can move with no torque (play), and how "
             "much the gearbox twists under load. The motor winds the torque slowly up and down, both ways, while "
-            "the output is held. The motor's encoder sees the play and the twist through the gearbox. (Isla "
-            "Studio doesn't model these yet; they're exported for when it does.)"), (
+            "the output is held. The motor's encoder sees the play and the twist through the gearbox. Most "
+            "simulators assume a rigid gearbox without play; these values show how far that is from the truth."), (
             "<b>Set up:</b> clamp the output rigidly in both directions, as close to the output as you can: bolt "
             "the output flange to the bench, or clamp the arm between two stops with no gap. Whatever bends in the "
             "clamp counts as gearbox twist. The test stops if the output moves more than the angle below."),
@@ -644,9 +644,9 @@ class OverviewPanel(QWidget):
         root.setSpacing(10)
         root.addWidget(label(
             "<b>Simulation model.</b> Everything a robot simulator needs to know about this actuator, from the "
-            "tests in the next tabs. Run each test once per actuator type, then export the model. Isla Studio "
-            "reads the exported <code>actuator_type</code> block into robot.json; any simulator can use the values "
-            "(the names are MuJoCo's where MuJoCo has them).", "secondary", wrap=True))
+            "tests in the next tabs. Run each test once per actuator type, then export the model. Any simulator can "
+            "use the values in the exported <code>actuator_type</code> block (the names are MuJoCo's where MuJoCo "
+            "has them).", "secondary", wrap=True))
 
         root.addWidget(section_title("Your robot"))
         grid = form_grid()
@@ -680,7 +680,7 @@ class OverviewPanel(QWidget):
         self.export_button = QPushButton("Export simulation model…")
         self.export_button.setObjectName("primary")
         self.export_button.clicked.connect(self._export)
-        self.copy_button = QPushButton("Copy actuator_type for Isla Studio")
+        self.copy_button = QPushButton("Copy actuator_type")
         self.copy_button.clicked.connect(self._copy)
         row.addWidget(self.export_button)
         row.addWidget(self.copy_button)
@@ -749,8 +749,8 @@ class OverviewPanel(QWidget):
         block = simulation_model(self.profile)["actuator_type"]
         QGuiApplication.clipboard().setText(json.dumps(block, indent=2, ensure_ascii=False))
         count = len(block["measured"])
-        self.status.setText(f"✔ Copied {count} measured values. Paste them into this actuator's entry under "
-                            "actuator_types in robot.json." if count else
+        self.status.setText(f"✔ Copied {count} measured values. Paste them into your robot's "
+                            "simulation model." if count else
                             "▲ Copied, but nothing is measured yet: run the tests first.")
 
 

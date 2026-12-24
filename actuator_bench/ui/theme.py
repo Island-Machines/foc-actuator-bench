@@ -1,5 +1,5 @@
 """Colors, fonts and the stylesheet. One explicit light theme so the app looks the same on
-macOS and Windows (and stays legible when the OS is in dark mode)."""
+every system (and stays legible when the OS is in dark mode)."""
 
 from __future__ import annotations
 
@@ -107,6 +107,17 @@ QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox {{
 }}
 QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus {{ border: 1px solid {ACCENT}; }}
 QDoubleSpinBox[invalid="true"], QLineEdit[invalid="true"] {{ border: 1px solid {CRITICAL}; }}
+/* Fields styled above lose their native arrows, so draw them: a triangle between white side borders. */
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button, QComboBox::drop-down {{ border: none; width: 18px; }}
+QAbstractSpinBox::up-arrow, QAbstractSpinBox::down-arrow, QComboBox::down-arrow {{
+    width: 0px; height: 0px; border-left: 4px solid #ffffff; border-right: 4px solid #ffffff;
+}}
+QAbstractSpinBox::up-arrow {{ border-bottom: 5px solid {INK_SECONDARY}; }}
+QAbstractSpinBox::down-arrow, QComboBox::down-arrow {{ border-top: 5px solid {INK_SECONDARY}; }}
+QAbstractSpinBox::up-arrow:disabled, QAbstractSpinBox::up-arrow:off {{ border-bottom-color: #cfcdc6; }}
+QAbstractSpinBox::down-arrow:disabled, QAbstractSpinBox::down-arrow:off, QComboBox::down-arrow:disabled {{
+    border-top-color: #cfcdc6;
+}}
 QProgressBar {{ border: 1px solid {BORDER}; border-radius: 4px; background: #ffffff; height: 10px; text-align: center; }}
 QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
 QPlainTextEdit {{ background: #ffffff; border: 1px solid {BORDER}; border-radius: 6px; }}

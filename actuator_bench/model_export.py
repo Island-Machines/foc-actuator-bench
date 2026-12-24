@@ -2,8 +2,8 @@
 
 ``model_values`` turns the latest result of each test on a profile into the values a simulator's
 actuator needs, each with where it came from. ``simulation_model`` packs them into a JSON file.
-Its ``actuator_type`` block uses the field names of Isla Studio's robot.json (MuJoCo's names where
-MuJoCo has the value); values nobody measured are left out and listed under ``not_measured`` so
+Its ``actuator_type`` block uses MuJoCo's field names where MuJoCo has the value; values nobody
+measured are left out and listed under ``not_measured`` so
 they never replace better numbers with guesses.
 """
 
@@ -35,7 +35,7 @@ TESTS = {
 
 @dataclass
 class ModelValue:
-    key: str                  # field name in the export (Isla Studio / MuJoCo where they have one)
+    key: str                  # field name in the export (MuJoCo's where it has one)
     label: str
     value: float | None
     unit: str
