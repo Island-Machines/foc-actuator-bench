@@ -29,7 +29,7 @@ The **Simulation model** tab measures these values on the bench and exports them
 All values are at the actuator's **output**, after the gearbox, in SI units: N·m, rad/s, kg·m²,
 N·m per rad/s, rad and N·m/rad. The field names are MuJoCo's where MuJoCo has the value. In
 [Island Studio](https://github.com/Island-Machines/island-studio), `armature`, `damping` and
-`frictionloss` go into a robot profile's `hardware.json`.
+`frictionloss` go on the joint in the robot's MuJoCo file.
 
 What the values mean to a simulator:
 
