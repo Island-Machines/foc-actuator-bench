@@ -5,16 +5,33 @@ import math
 
 import pytest
 
+from actuator_bench.backends.base import BackendError
 from actuator_bench.backends.sim_simplefoc import SimulatedSimpleFOCBoard
 from actuator_bench.backends.simulator import SimActuator
 from actuator_bench.calibration import fit_calibration
 from actuator_bench.control import ControlMode
-from actuator_bench.controllers.commander import CommanderLink, format_number, parse_number, reply_prefix
+from actuator_bench.controllers.commander import (
+    CommanderLink,
+    format_number,
+    parse_number,
+    reply_prefix,
+)
 from actuator_bench.controllers.simplefoc import SimpleFOCMotor
-from actuator_bench.model_tests import FrictionTest, FrictionTestParams, SpeedTest, SpeedTestParams, ThermalTest, \
-    ThermalTestParams
+from actuator_bench.model_tests import (
+    FrictionTest,
+    FrictionTestParams,
+    SpeedTest,
+    SpeedTestParams,
+    ThermalTest,
+    ThermalTestParams,
+)
 from actuator_bench.odrive_api import AxisState
-from actuator_bench.procedures import CalibrationSweep, CalibrationSweepParams, StallTest, StallTestParams
+from actuator_bench.procedures import (
+    CalibrationSweep,
+    CalibrationSweepParams,
+    StallTest,
+    StallTestParams,
+)
 from actuator_bench.samples import Limits
 from actuator_bench.torque import TorqueModel
 
@@ -78,6 +95,45 @@ def test_link_skips_stray_output_and_reads_errors(rig_factory):
     assert "MOT: Align sensor." in rig.device.device_messages
 
 
+def test_excessive_commander_output_does_not_hide_a_lost_reply(rig_factory):
+    rig = foc_rig(rig_factory)
+    link, board = rig.device.link, rig.device.board
+    board.inject_line("x" * 8192)
+    with pytest.raises(BackendError, match="too long"):
+        link.ask("ME")
+    assert link.ask("MC") == "torque"
+    assert all(len(line) < 8192 for line in rig.device.device_messages)
+
+
+def test_commander_scan_has_a_deadline_even_if_the_board_repeats_itself(monkeypatch):
+    from types import SimpleNamespace
+
+    from actuator_bench.backends import serial_io
+    from actuator_bench.controllers import commander
+
+    class RepeatingBoard:
+        ticks = 0
+        in_waiting = len(b"?M:Motor\n")
+
+        def write(self, data):
+            return len(data)
+
+        def read(self, size):
+            self.ticks += 1
+            if self.ticks > 100:
+                pytest.fail("repeated scan replies prevented timeout")
+            return b"?M:Motor\n"
+
+    board = RepeatingBoard()
+    clock = SimpleNamespace(monotonic=lambda: board.ticks * .05)
+    monkeypatch.setattr(commander, "time", clock)
+    monkeypatch.setattr(serial_io, "time", clock)
+    link = CommanderLink(timeout=.3)
+    link._ser = board
+    assert link.scan() == {"M": "Motor"}
+    assert board.ticks <= 20
+
+
 # --- Connecting ----------------------------------------------------------------------------------
 
 def test_connect_reports_the_board_and_its_checks(rig_factory):
@@ -91,6 +147,8 @@ def test_connect_reports_the_board_and_its_checks(rig_factory):
     assert r.can_arm
     assert r.current_lim == pytest.approx(20.0)
     assert any(kind == "ok" and "FOC current" in text for kind, text in r.checks)
+    assert any("estimat" in text and "Iq" in text for _, text in r.checks)
+    assert any("nominal" in text.lower() and "A" in text for _, text in r.checks)
     assert rig.device.motor_parameters().pole_pairs == rig.sim.actuator.pole_pairs
     rig.run(0.5)
     assert rig.listener.slow[-1].vbus == pytest.approx(24.0, abs=0.5)
@@ -162,6 +220,39 @@ def test_watchdog_stops_motor_if_app_freezes(rig_factory):
     assert not rig.listener.slow[-1].errors
 
 
+@pytest.mark.parametrize("timeout", [1e-9, 0.0005, -1.0, math.inf, math.nan])
+def test_invalid_watchdog_cannot_silently_send_disable_or_enable_motor(rig_factory, timeout):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    board.received_lines.clear()
+    rig.worker.set_watchdog(timeout)
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.run(0.05)
+    assert not rig.worker.armed and not rig.device.watchdog_on
+    assert "ME1" not in board.received_lines
+    assert "BW0" not in board.received_lines
+
+
+@pytest.mark.parametrize("current, speed", [(1e-9, 1), (1, 1e-10)])
+def test_limits_rounded_to_zero_are_refused_before_sending(rig_factory, current, speed):
+    rig = foc_rig(rig_factory, board={"bench": False})
+    board = rig.device.board
+    board.received_lines.clear()
+    with pytest.raises(BackendError, match="limit"):
+        rig.device.set_limits(vel_limit=speed, current_lim=current)
+    assert not board.received_lines
+
+
+def test_direct_drive_locked_output_does_not_generate_a_false_overspeed(rig_factory):
+    rig = foc_rig(rig_factory, SimActuator(scenario="locked", gear_ratio=1.0),
+                  limits=Limits(max_current=10, max_motor_speed=1))
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.worker.set_output_torque(0.2)
+    rig.run(0.8)
+    assert rig.worker.connected and rig.worker.armed
+    assert abs(rig.listener.column("vel")[-1]) < .02
+
+
 def test_bench_firmware_trips_a_motor_that_runs_away(rig_factory):
     # SimpleFOC doesn't limit the speed in torque mode; the bench firmware trips at 1.2 x the limit.
     rig = foc_rig(rig_factory, SimActuator(scenario="free"), limits=Limits(max_current=10.0, max_motor_speed=3.0))
@@ -217,6 +308,35 @@ def test_plain_sketch_cant_run_the_thermal_test(rig_factory):
     assert not rig.worker.armed
 
 
+def test_missing_fast_replies_still_attempt_stop_on_plain_sketch(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory, SimActuator(scenario="locked"), board={"bench": False})
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.worker.set_output_torque(1)
+    rig.run(0.1)
+    assert rig.worker.armed
+    monkeypatch.setattr(rig.device.board, "_monitor", lambda *_: None)
+    rig.device.link.timeout = 0.001
+    rig.run(0.2)
+    assert not rig.worker.connected
+    assert rig.sim.read("axis0.current_state") == AxisState.IDLE
+
+
+def test_rejected_disable_does_not_zero_position_or_disable_watchdog(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory, SimActuator(scenario="free"))
+    board = rig.device.board
+    rig.sim.turn_output_by_hand(0.25)
+    rig.run(0.1)
+    rig.worker.arm(ControlMode.POSITION)
+    rig.run(0.1)
+    assert board.target > 0
+    monkeypatch.setattr(board, "_enable", lambda on: None)
+    rig.worker.estop()
+    rig.run(0.1)
+    assert board.target > 0
+    assert board.watchdog_s > 0
+    assert not rig.worker.connected
+
+
 # --- Simulation-model tests ------------------------------------------------------------------------
 
 def true_model(actuator: SimActuator) -> TorqueModel:
@@ -250,6 +370,21 @@ def test_speed_test_takes_motor_values_from_setup(rig_factory):
     # No supply voltage from a plain sketch: the back-EMF can't be worked out, and it says so.
     assert not status.success
     assert "doesn't report its supply voltage" in status.message
+    assert not any(on for on, _ in rig.listener.armed)
+    assert "ME1" not in rig.device.board.received_lines
+    assert not test.runs
+
+
+@pytest.mark.parametrize("query", ["WT", "LU"])
+def test_no_load_test_does_not_guess_the_driver_limits(rig_factory, monkeypatch, query):
+    rig = foc_rig(rig_factory, SimActuator(scenario="free"), limits=Limits(5, 40))
+    board = rig.device.board
+    motor = board._motor
+    monkeypatch.setattr(board, "_motor", lambda cmd: board._reply("M" + cmd, "err") if cmd == query else motor(cmd))
+    status = rig.run_procedure(SpeedTest(SpeedTestParams(both_directions=False)))
+    assert not status.success and "voltage" in status.message
+    assert "ME1" not in board.received_lines
+    assert not any(on for on, _ in rig.listener.armed)
 
 
 def test_friction_test(rig_factory):
@@ -271,27 +406,205 @@ def test_change_mode_avoids_target_unit_spike():
                          opener=lambda *_: board, kind="simulator")
     link.connect()
     motor = SimpleFOCMotor(link)
-    sent = []
-    orig_query = motor._query
-
-    def spy_query(commands):
-        sent.append(list(commands))
-        return orig_query(commands)
-
-    motor._query = spy_query
+    sent = board.received_lines
     try:
         motor.read_info()
         motor.arm(ControlMode.VELOCITY, vel_limit=20.0, current_lim=5.0)
         sent.clear()
         motor.change_mode(ControlMode.TORQUE)
-        assert sent[-1] == ["M0", "MC0"]
+        assert list(sent) == ["M0", "MC0"]
         sent.clear()
         motor.change_mode(ControlMode.POSITION)
         # Position transition pauses outputs before setting MC2 and matching angle target
-        assert sent[-1][0] == "ME0" and sent[-1][1] == "MC2" and sent[-1][-1] == "ME1"
+        assert list(sent)[:3] == ["BF", "ME0", "MC2"] and sent[-1] == "ME1"
+        assert len(sent) == 5 and sent[-2].startswith("M")
         sent.clear()
         motor.change_mode(ControlMode.TORQUE)
-        assert sent[-1] == ["ME0", "MC0", "M0", "ME1"]
+        assert list(sent) == ["ME0", "MC0", "M0", "ME1"]
     finally:
         motor.disarm()
         motor.close()
+
+
+@pytest.mark.parametrize("command", ["MLC", "MLV", "MC", "M", "BO", "BW", "BK"])
+def test_rejected_setup_commands_prevent_enable(rig_factory, monkeypatch, command):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    run = board._run
+
+    def reject(line):
+        if reply_prefix(line) == command and (len(line) > len(command) or command == "BK"):
+            board._reply(command, "err")
+        else:
+            run(line)
+
+    monkeypatch.setattr(board, "_run", reject)
+    rig.worker.arm(ControlMode.VELOCITY)
+    rig.run(0.1)
+    assert "ME1" not in board.received_lines
+    assert not rig.worker.armed
+
+
+def test_rejected_pause_never_writes_a_position_target_in_amps(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    rig.sim.turn_output_by_hand(0.25)
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.run(0.05)
+    monkeypatch.setattr(board, "_enable", lambda on: None)
+    board.received_lines.clear()
+    rig.worker.change_mode(ControlMode.POSITION)
+    rig.run(0.05)
+    assert "MC2" not in board.received_lines
+    assert "ME1" not in board.received_lines
+
+
+def test_rejected_position_mode_never_reenables(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.run(0.05)
+    monkeypatch.setattr(board, "_set_motion", lambda motion: None)
+    board.received_lines.clear()
+    rig.worker.change_mode(ControlMode.POSITION)
+    rig.run(0.05)
+    assert "ME1" not in board.received_lines
+    assert not rig.worker.armed
+
+
+def test_explicit_alignment_failure_is_not_a_missing_reply(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    run = board._run
+    monkeypatch.setattr(board, "_run", lambda line: board._reply("BA", "0") if line == "BA" else run(line))
+    with pytest.raises(BackendError, match="alignment failed"):
+        rig.device.start_calibration()
+
+
+def test_previous_ready_state_does_not_confirm_a_lost_alignment_request(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory)
+    ask = rig.device._ask
+
+    def drop_alignment(cmd, timeout=None):
+        if cmd == "BA":
+            raise BackendError("no reply to BA")
+        return ask(cmd, timeout)
+
+    monkeypatch.setattr(rig.device, "_ask", drop_alignment)
+    with pytest.raises(BackendError, match="no reply to BA"):
+        rig.device.start_calibration()
+
+
+def test_malformed_enable_reply_is_not_an_idle_confirmation(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory, board={"bench": False})
+    board = rig.device.board
+    monkeypatch.setattr(board, "_motor", lambda cmd: board._reply("ME", "err"))
+    with pytest.raises(BackendError):
+        rig.device.read_slow()
+
+
+def test_restores_watchdog_and_speed_trip_and_commander_on_close(rig_factory):
+    rig = foc_rig(rig_factory)
+    motor, board = rig.device, rig.device.board
+    motor.link.query(["BW2", "BO15"])
+    motor.remember_config()
+    motor.arm(ControlMode.POSITION, vel_limit=2, current_lim=2, watchdog_timeout=0.8)
+    motor.disarm()
+    motor.restore_config()
+    motor.close()
+    assert (board.watchdog_s, board.overspeed_rad_s) == (2, 15)
+    assert (board.decimals, board.verbose) == (3, 2)
+
+
+def test_close_after_read_only_probe_restores_command_format(rig_factory):
+    rig = foc_rig(rig_factory)
+    motor, board = rig.device, rig.device.board
+    board.received_lines.clear()
+    motor.close()
+    assert (board.decimals, board.verbose) == (3, 2)
+    assert not any(line.startswith(("M", "B")) for line in board.received_lines)
+
+
+def test_readiness_only_requests_one_status_and_no_resistance(rig_factory):
+    rig = foc_rig(rig_factory)
+    motor, board = rig.device, rig.device.board
+    board.received_lines.clear()
+    motor.readiness()
+    assert board.received_lines.count("BS") == 1
+    assert "MR" not in board.received_lines
+
+
+def test_stop_during_mode_change_does_not_reenable_the_board(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.run(.05)
+    board.received_lines.clear()
+    set_motion = board._set_motion
+
+    def stop_between_commands(mode):
+        set_motion(mode)
+        if mode == 2:
+            rig.worker.estop()
+
+    monkeypatch.setattr(board, "_set_motion", stop_between_commands)
+    rig.worker.change_mode(ControlMode.POSITION)
+    rig.run(.05)
+    assert "ME1" not in board.received_lines
+    assert not rig.worker.armed
+
+
+def test_read_only_disconnect_leaves_motor_settings_untouched(rig_factory):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    board.received_lines.clear()
+    rig.worker.disconnect()
+    rig.worker.step()
+    assert not any(line.startswith(("M", "B")) for line in board.received_lines)
+
+
+def test_cancelling_an_unstarted_arm_on_return_to_connect_does_not_write(rig_factory):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    board.received_lines.clear()
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.worker.disarm()
+    rig.worker.step()
+    assert not any(line.startswith(("ME", "MC", "M0")) for line in board.received_lines)
+
+
+def test_disconnect_warns_if_board_rejects_a_setting_restore(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory)
+    board = rig.device.board
+    rig.worker.arm(ControlMode.VELOCITY)
+    rig.worker.step()
+    run = board._run
+    monkeypatch.setattr(board, "_run", lambda line: board._reply("MLC", "err") if line == "MLC2" else run(line))
+    rig.worker.disconnect()
+    rig.worker.step()
+    assert not rig.worker.connected
+    assert any(level == "warning" and "MLC" in message for level, message in rig.listener.messages)
+    assert board.velocity_limit == 20  # other settings should still be restored
+
+
+@pytest.mark.parametrize("maximum", [0.0, -2.0, float("nan")])
+def test_invalid_bench_current_limit_cannot_enable_the_board(rig_factory, maximum):
+    rig = foc_rig(rig_factory, board={"max_current": maximum}, expect_connected=False)
+    assert not rig.worker.connected
+    assert "current limit" in rig.listener.connection[-1].message
+
+
+def test_simulated_commander_history_is_bounded(rig_factory):
+    board = foc_rig(rig_factory).device.board
+    board.write(b"?\n" * 10000)
+    assert 0 < len(board.received_lines) < 10000
+
+
+def test_invalid_feedback_fault_is_identified_and_blocks_arm(rig_factory, monkeypatch):
+    rig = foc_rig(rig_factory)
+    monkeypatch.setattr(rig.device.board, "_faults", lambda: 0x80)
+    readiness = rig.device.readiness()
+    assert not readiness.can_arm and readiness.errors[0].name == "INVALID_FEEDBACK"
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.worker.step()
+    assert not rig.worker.armed

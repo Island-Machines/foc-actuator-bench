@@ -39,12 +39,15 @@ def test_calibration_overrides_nominal_constant():
 def test_command_scaling_compensates_odrive_torque_constant():
     # The ODrive turns input_torque into current with ITS torque_constant (here the 0.04 default),
     # so the app's current commands are converted with that value, not the motor's real Kt.
-    from actuator_bench.backends.simulator import SimActuator, SimulatedODrive, SimulatorBackend
+    from actuator_bench.backends.simulator import (
+        SimActuator,
+        SimulatedODrive,
+        SimulatorBackend,
+    )
     from actuator_bench.controllers.odrive import ODriveAxis
 
     sim = SimulatedODrive(SimActuator(odrive_kt_configured=False))
     dev = ODriveAxis(SimulatorBackend(sim))
-    dev.motor_kt = 0.0827
     assert dev.readiness().kt_device == pytest.approx(0.04)
     model = TorqueModel(kt_motor=0.0827, gear_ratio=6.0, efficiency=1.0)
     current = model.current_for_output_torque(3.0)
@@ -101,3 +104,22 @@ def test_stats_peak_mean_rms():
     assert stats.duration == 3.0
     stats.reset()
     assert stats.count == 0 and stats.rms == 0.0
+
+
+@pytest.mark.parametrize("value", [math.inf, math.nan])
+def test_nonfinite_model_and_limits_are_rejected(value):
+    from actuator_bench.samples import Limits
+
+    for convert in (kt_from_kv, kv_from_kt):
+        with pytest.raises(ValueError):
+            convert(value)
+    with pytest.raises(ValueError):
+        TorqueModel(kt_motor=value)
+    with pytest.raises(ValueError):
+        TorqueModel(kt_motor=0.1, gear_ratio=value)
+    with pytest.raises(ValueError):
+        TorqueModel(kt_motor=0.1, calibrated_k_out=value)
+    with pytest.raises(ValueError):
+        Limits(max_current=value, max_motor_speed=3)
+    with pytest.raises(ValueError):
+        Limits(max_current=5, max_motor_speed=value)

@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import json
 import math
+import sys
 from datetime import datetime
+from itertools import count, zip_longest
 from pathlib import Path
 
 from .samples import SampleBatch
@@ -37,8 +39,8 @@ def timestamp() -> str:
     return datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
 
-def _format(value: float, field: str) -> str:
-    if value is None or (isinstance(value, float) and math.isnan(value)):
+def _format(value: float | None, field: str) -> str:
+    if value is None or not math.isfinite(value):
         return ""
     if field == "state":
         return str(int(value))
@@ -48,14 +50,25 @@ def _format(value: float, field: str) -> str:
 class CsvRecorder:
     """Writes samples as they arrive. Comment lines starting with '#' hold the settings used."""
 
-    def __init__(self, path: Path, metadata: dict):
+    def __init__(self, path: Path, metadata: dict, *, unique: bool = False):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = open(self.path, "w", newline="", encoding="utf-8")
-        for key, value in metadata.items():
-            self._file.write(f"# {key}: {value}\n")
-        self._writer = csv.writer(self._file)
-        self._writer.writerow([name for name, _ in COLUMNS])
+        for n in count(2):
+            try:
+                self._file = self.path.open("x", newline="", encoding="utf-8")
+                break
+            except FileExistsError:
+                if not unique:
+                    raise
+                self.path = Path(path).with_stem(f"{Path(path).stem}-{n}")
+        try:
+            for key, value in metadata.items():
+                self._file.write(f"# {key}: {' '.join(str(value).splitlines())}\n")
+            self._writer = csv.writer(self._file)
+            self._writer.writerow([name for name, _ in COLUMNS])
+        except Exception:
+            self._file.close()
+            raise
         self.rows = 0
         self.stats = TorqueStats()
 
@@ -92,32 +105,39 @@ def read_recording(path: Path) -> tuple[dict[str, str], list[str], list[list[str
     return metadata, rows[0], rows[1:]
 
 
-def _clean_for_json(value):
-    if isinstance(value, float) and not math.isfinite(value):
+def json_ready(value):
+    """Keep missing measurements as null in test, profile and simulation JSON."""
+    if isinstance(value, (int, float)) and not -sys.float_info.max <= value <= sys.float_info.max:
         return None
     if isinstance(value, dict):
-        return {k: _clean_for_json(v) for k, v in value.items()}
+        return {k: json_ready(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_clean_for_json(v) for v in value]
+        return [json_ready(v) for v in value]
     if hasattr(value, "to_dict"):
-        return _clean_for_json(value.to_dict())
+        return json_ready(value.to_dict())
     return value
 
 
 def save_test_result(base_dir: Path, name: str, result: dict, metadata: dict) -> Path:
     """Create ``<base_dir>/<timestamp>_<name>/`` with summary.json and data.csv."""
-    folder = Path(base_dir) / f"{timestamp()}_{name}"
-    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"{timestamp()}_{name}"
+    for n in count(1):
+        folder = Path(base_dir) / (stem if n == 1 else f"{stem}-{n}")
+        try:
+            folder.mkdir(parents=True)
+            break
+        except FileExistsError:
+            continue
     series = result.get("series") or {}
     summary = {"metadata": metadata, "result": {k: v for k, v in result.items() if k != "series"}}
     (folder / "summary.json").write_text(
-        json.dumps(_clean_for_json(summary), indent=2, ensure_ascii=False, default=str), encoding="utf-8"
+        json.dumps(json_ready(summary), indent=2, ensure_ascii=False, allow_nan=False, default=str), encoding="utf-8"
     )
     if series:
         keys = list(series)
         with open(folder / "data.csv", "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(keys)
-            for row in zip(*(series[k] for k in keys)):
-                writer.writerow([f"{v:.6g}" for v in row])
+            for row in zip_longest(*(series[k] for k in keys)):
+                writer.writerow([_format(v, k) for k, v in zip(keys, row)])
     return folder

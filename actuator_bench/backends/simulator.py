@@ -20,7 +20,13 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 
-from ..odrive_api import CALIBRATION_STATES, MAX_PHASE_VOLTAGE_PER_BUS_VOLT, AxisState, ControlMode, InputMode
+from ..odrive_api import (
+    CALIBRATION_STATES,
+    MAX_PHASE_VOLTAGE_PER_BUS_VOLT,
+    AxisState,
+    ControlMode,
+    InputMode,
+)
 from ..torque import KT_PER_KV
 from .base import Backend, PropertyUnavailable
 
@@ -110,7 +116,7 @@ class _Prop:
 _AXIS_CONFIG_DEFAULTS: list[tuple[str, object, type]] = [
     ("config.enable_watchdog", False, bool),
     ("config.watchdog_timeout", 0.0, float),
-    ("motor.config.torque_constant", 0.04, float),  # factory default; axis0 gets the actuator's value
+    ("motor.config.torque_constant", 0.04, float),  # factory default for the unattached axis
     ("motor.config.current_lim", 10.0, float),
     ("motor.config.torque_lim", math.inf, float),
     ("motor.config.pole_pairs", 7, int),
@@ -203,7 +209,11 @@ class SimulatedODrive:
         clock: Callable[[], float] | None = None,
         seed: int | None = 1,
         step_s: float = 0.001,
+        attached_axis: int = 0,
     ):
+        if attached_axis not in (0, 1):
+            raise ValueError("Choose M0 or M1")
+        self.attached_axis = attached_axis
         self.actuator = actuator or SimActuator()
         self._clock = clock or time.perf_counter
         self._rng = random.Random(seed)
@@ -217,8 +227,8 @@ class SimulatedODrive:
         self.vbus = self.actuator.supply_voltage
         self.ibus = 0.0
         self.saved_configuration = False
-        self.axes = [_SimAxis(0, has_motor=True), _SimAxis(1, has_motor=False)]
-        self._apply_actuator_config(self.axes[0])
+        self.axes = [_SimAxis(i, has_motor=i == attached_axis) for i in range(2)]
+        self._apply_actuator_config(self.axes[attached_axis])
         self._props: dict[str, _Prop] = {}
         self._funcs: dict[str, Callable[[], object]] = {}
         self._build_registry()
@@ -271,19 +281,20 @@ class SimulatedODrive:
                     raise AttributeError(f"SimActuator has no field {key!r}")
                 setattr(self.actuator, key, value)
             if "current_lim" in changes:
-                self.axes[0].cfg["motor.config.current_lim"] = float(self.actuator.current_lim)
+                self.axes[self.attached_axis].cfg["motor.config.current_lim"] = float(self.actuator.current_lim)
 
-    def turn_output_by_hand(self, output_turns: float, axis: int = 0) -> None:
+    def turn_output_by_hand(self, output_turns: float, axis: int | None = None) -> None:
         """Turn the output like a hand would (only while the motor is off and nothing holds the output)."""
         with self._lock:
             self._advance()
-            ax = self.axes[axis]
+            ax = self.axes[self.attached_axis if axis is None else axis]
             if ax.state == AxisState.IDLE and ax.has_motor and self.actuator.scenario in ("free", "lever"):
                 ax.pos += output_turns * self.actuator.gear_ratio
 
-    def true_output_torque(self, axis: int = 0) -> float:
+    def true_output_torque(self, axis: int | None = None) -> float:
         a = self.actuator
-        return a.kt_true * self.axes[axis].iq * a.gear_ratio * a.true_efficiency
+        ax = self.axes[self.attached_axis if axis is None else axis]
+        return a.kt_true * ax.iq * a.gear_ratio * a.true_efficiency
 
     def inject_error(self, axis: int, component: str, bit: int) -> None:
         """Raise an error as if the firmware had detected it (for testing the UI)."""
@@ -479,9 +490,9 @@ class SimulatedODrive:
         a = self.actuator
         cfg = ax.cfg
 
-        if cfg["config.enable_watchdog"] and self._t > ax.wd_deadline:
-            if not ax.error & _AXIS_WATCHDOG_EXPIRED:
-                self._fail(ax, _AXIS_WATCHDOG_EXPIRED)
+        if (cfg["config.enable_watchdog"] and self._t > ax.wd_deadline
+                and not ax.error & _AXIS_WATCHDOG_EXPIRED):
+            self._fail(ax, _AXIS_WATCHDOG_EXPIRED)
 
         if ax.state in CALIBRATION_STATES and ax.calibration_end is not None:
             if a.scenario == "locked":
@@ -495,13 +506,9 @@ class SimulatedODrive:
             torque_cmd = self._controller(ax, dt)
         kt_cfg = float(cfg["motor.config.torque_constant"]) or 1e-9
         ax.iq_set = torque_cmd / kt_cfg if ax.state == AxisState.CLOSED_LOOP_CONTROL else 0.0
-        # current loop: first-order response (~0.5 ms), within the voltage the bus allows
+        # Current loop: first-order response (~0.5 ms). Apply the phase voltage
+        # limit together with the mechanical step, where the new speed is known.
         ax.iq += (ax.iq_set - ax.iq) * (1.0 - math.exp(-dt / 0.0005))
-        if ax.state == AxisState.CLOSED_LOOP_CONTROL and ax.has_motor:
-            available = self.max_phase_voltage(self.vbus)
-            back_emf = a.flux * ax.vel * TWO_PI
-            r = max(a.phase_resistance, 1e-6)
-            ax.iq = min(max(ax.iq, (-available - back_emf) / r), (available - back_emf) / r)
 
         if not ax.has_motor:
             return
@@ -545,10 +552,10 @@ class SimulatedODrive:
         if mode >= ControlMode.VELOCITY and cfg["controller.config.enable_vel_limit"]:
             vel_des = max(-vel_lim, min(vel_lim, vel_des))
 
-        if cfg["controller.config.enable_overspeed_error"]:
-            if abs(vel_est) > float(cfg["controller.config.vel_limit_tolerance"]) * vel_lim:
-                self._fail(ax, _AXIS_CONTROLLER_FAILED, "controller", _CONTROLLER_OVERSPEED)
-                return 0.0
+        if (cfg["controller.config.enable_overspeed_error"]
+                and abs(vel_est) > float(cfg["controller.config.vel_limit_tolerance"]) * vel_lim):
+            self._fail(ax, _AXIS_CONTROLLER_FAILED, "controller", _CONTROLLER_OVERSPEED)
+            return 0.0
 
         torque = ax.torque_setpoint
         v_err = 0.0
@@ -580,6 +587,30 @@ class SimulatedODrive:
             ax.vel_integrator = max(-lim, min(lim, ax.vel_integrator))
         return torque
 
+    def _speed_and_current(self, ax: _SimAxis, dt: float, momentum: float, inertia: float) -> tuple[float, float]:
+        """Solve one step in output radians, including load impulses in momentum."""
+        a = self.actuator
+        drive = a.true_k_out * dt  # output angular impulse per amp
+        friction = a.coulomb_friction * dt
+        iq = ax.iq
+        p = momentum + drive * iq
+        # Static friction can stop the rotor, never reverse it.
+        omega = (p - max(-friction, min(p, friction))) / inertia
+        if ax.state == AxisState.CLOSED_LOOP_CONTROL:
+            available = max(0.0, self.max_phase_voltage(self.vbus))
+            emf = a.flux * a.gear_ratio
+            r = max(a.phase_resistance, 1e-6)
+            required = emf * omega + r * iq
+            if abs(required) > available:
+                # At saturation I = (V - emf * omega) / R. Solve for the end
+                # speed implicitly: the back-EMF term acts as a damper. Using
+                # the old speed here can inject energy and reverse a low-KV motor.
+                voltage = math.copysign(available, required)
+                p = momentum + drive * voltage / r
+                omega = (p - max(-friction, min(p, friction))) / (inertia + drive * emf / r)
+                iq = (voltage - emf * omega) / r
+        return omega, iq
+
     def _mechanics(self, ax: _SimAxis, dt: float) -> None:
         a = self.actuator
         n = a.gear_ratio
@@ -598,19 +629,8 @@ class SimulatedODrive:
             lever_moment = a.mass_kg * a.arm_length_m + a.arm_mass_kg * a.arm_length_m / 2.0
             external = -G * lever_moment * math.cos(theta)
 
-        drive = a.kt_true * ax.iq * n * a.true_efficiency
-        applied = drive + external - a.viscous_friction * omega
-        stiction = a.coulomb_friction
-        if abs(omega) < 1e-4:
-            if abs(applied) <= stiction:
-                omega_new = 0.0
-            else:
-                omega_new = omega + (applied - math.copysign(stiction, applied)) / inertia * dt
-        else:
-            omega_new = omega + (applied - math.copysign(stiction, omega)) / inertia * dt
-            if omega_new * omega < 0 and abs(applied) <= stiction:
-                omega_new = 0.0  # friction stops the motion, it can't reverse it
-
+        momentum = inertia * omega + external * dt
+        omega_new, ax.iq = self._speed_and_current(ax, dt, momentum, inertia + dt * a.viscous_friction)
         theta_new = theta + omega_new * dt
         if a.scenario == "wall":
             limit = math.radians(a.wall_angle_deg)
@@ -630,17 +650,21 @@ class SimulatedODrive:
         omega = ax.vel / n * TWO_PI
         inertia = a.rotor_inertia * n * n
         play = math.radians(a.backlash_deg) / 2.0
-        twist = math.copysign(max(0.0, abs(theta) - play), theta)
-        damping = 0.6 * math.sqrt(a.gear_stiffness * inertia) if twist else 0.0
-        applied = a.kt_true * ax.iq * n * a.true_efficiency - a.gear_stiffness * twist - damping * omega
-        stiction = a.coulomb_friction
-        if abs(omega) < 1e-4 and abs(applied) <= stiction:
-            omega_new = 0.0
-        else:
-            direction = omega if abs(omega) >= 1e-4 else applied
-            omega_new = omega + (applied - math.copysign(stiction, direction)) / inertia * dt
-            if omega_new * omega < 0 and abs(applied) <= stiction:
-                omega_new = 0.0
+        momentum = inertia * omega
+        omega_new, iq = self._speed_and_current(ax, dt, momentum, inertia)
+        free_angle = theta + omega_new * dt
+        if abs(free_angle) > play:
+            # Solve the spring and damper at the end of the step (backward Euler).
+            # An explicit spring injects energy at 1 ms for a light direct-drive rotor.
+            k = a.gear_stiffness
+            damping = 0.6 * math.sqrt(k * inertia)
+            gap = math.copysign(play, free_angle) - theta
+            momentum += dt * k * gap
+            if gap * free_angle > 0:
+                # On first contact only the motion beyond the gap is damped.
+                momentum += damping * gap
+            omega_new, iq = self._speed_and_current(ax, dt, momentum, inertia + dt * (damping + k * dt))
+        ax.iq = iq
         ax.pos = (theta + omega_new * dt) / TWO_PI * n
         ax.vel = omega_new / TWO_PI * n
 

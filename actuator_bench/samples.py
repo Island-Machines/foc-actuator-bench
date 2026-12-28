@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -70,3 +71,7 @@ class Limits:
 
     max_current: float        # A (motor phase current, Iq)
     max_motor_speed: float    # motor turns/s
+
+    def __post_init__(self) -> None:
+        if not all(math.isfinite(x) and x > 0 for x in (self.max_current, self.max_motor_speed)):
+            raise ValueError("Current and speed limits must be finite and positive")

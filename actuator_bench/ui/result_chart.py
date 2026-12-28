@@ -83,7 +83,7 @@ class ResultChart(QWidget):
         self.readout.setText("")
         self._x, self._y = np.empty(0), np.empty(0)
 
-    def show(self, x, y, *, x_label: str, y_label: str, x_unit: str = "", y_unit: str = "",
+    def set_data(self, x, y, *, x_label: str, y_label: str, x_unit: str = "", y_unit: str = "",
              fit_x=None, fit_y=None, as_points: bool = False, from_zero: bool = False) -> None:
         """Measured ``x, y`` as points or a line, the fit as a gray line, both axes titled."""
         self.clear()
@@ -109,7 +109,7 @@ class ResultChart(QWidget):
                 self.plot.setYRange(low - (pad if low < 0 else 0.0), high + pad, padding=0)
 
     def _mouse_moved(self, pos) -> None:
-        if not self._x.size or not self.view.sceneBoundingRect().contains(pos):
+        if not self._x.size or not self.plot.sceneBoundingRect().contains(pos):
             self.readout.setText("")
             return
         point = self.plot.vb.mapSceneToView(pos)

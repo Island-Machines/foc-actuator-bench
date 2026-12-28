@@ -3,7 +3,12 @@ from __future__ import annotations
 import pytest
 
 from actuator_bench.acquisition import AcquisitionWorker, ConnectRequest, WorkerListener
-from actuator_bench.backends.simulator import ManualClock, SimActuator, SimulatedODrive, SimulatorBackend
+from actuator_bench.backends.simulator import (
+    ManualClock,
+    SimActuator,
+    SimulatedODrive,
+    SimulatorBackend,
+)
 from actuator_bench.samples import Limits
 from actuator_bench.torque import TorqueModel, kt_from_kv
 
@@ -75,7 +80,7 @@ class Rig:
             assert self.listener.connection[-1].state == "connected", self.listener.connection[-1].message
 
     def run(self, seconds: float) -> None:
-        for _ in range(int(round(seconds / self.dt))):
+        for _ in range(round(seconds / self.dt)):
             self.clock.advance(self.dt)
             self.worker.step()
 
@@ -104,3 +109,33 @@ def rig_factory():
     yield make
     for rig in rigs:
         rig.worker.shutdown()
+
+
+@pytest.fixture
+def window(tmp_path, monkeypatch):
+    import gc
+
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+    import shiboken6
+
+    import actuator_bench.settings as settings_module
+
+    monkeypatch.setattr(settings_module, "config_dir", lambda: tmp_path / "config")
+    from actuator_bench.settings import AppSettings
+    from actuator_bench.ui.main_window import MainWindow
+    from actuator_bench.ui.theme import apply_theme
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    apply_theme(app)
+    holder = [MainWindow(AppSettings(data_dir=str(tmp_path / "data"), sim_scenario="wall"))]
+    holder[0].show()
+    yield holder, app
+    # Free the window while Qt is alive rather than during interpreter teardown. pytest caches what
+    # a fixture yields, so the window lives in a list we can empty; deleting the C++ side breaks the
+    # lambda connection cycles the GC can't see through.
+    win = holder.pop()
+    win.close()
+    app.processEvents()
+    shiboken6.delete(win)
+    del win
+    gc.collect()

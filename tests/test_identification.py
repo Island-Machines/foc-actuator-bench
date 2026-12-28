@@ -150,3 +150,36 @@ def test_friction_fit_says_how_sure_it_is():
     assert 0 < fit.coulomb_error < 0.05
     assert abs(fit.coulomb - 0.8) < 3 * fit.coulomb_error
     assert abs(fit.viscous - 0.12) < 3 * fit.viscous_error
+
+
+def test_time_to_limit_is_zero_when_already_hot():
+    t = np.arange(0, 60, 1.0)
+    fit = fit_thermal(t, 25.0 + 40.0 * (1 - np.exp(-t / 300.0)), current=10.0)
+    assert fit.time_to_limit(5, 50, ambient=60) == 0
+    assert fit.time_to_limit(0, 50, ambient=50) == 0
+
+
+@pytest.mark.parametrize("current", [math.nan, math.inf, 0])
+def test_thermal_fit_requires_real_heating_current(current):
+    t = np.arange(0, 60, 1.0)
+    with pytest.raises(ValueError, match="current"):
+        fit_thermal(t, 25.0 + 40.0 * (1 - np.exp(-t / 300.0)), current=current)
+
+
+def test_friction_cannot_report_a_negative_coulomb_coefficient():
+    levels = [FrictionLevel(s, 0.8 * s - 0.2, 0.2 - 0.8 * s, 20, 20) for s in (0.5, 1.0, 2.0)]
+    fit = fit_friction(levels)
+    assert fit.coulomb == 0.0
+    assert fit.viscous == pytest.approx(sum(s.speed * s.friction for s in levels) /
+                                         sum(s.speed ** 2 for s in levels))
+
+
+def test_unusable_swings_are_rejected():
+    with pytest.raises(ValueError):
+        analyze_swing(np.ones(30), np.ones(30), np.ones(30), 1.5)
+
+
+def test_flat_torque_is_rejected():
+    torque = np.repeat([-1.0, -0.6, 0.6, 1.0], 12)
+    with pytest.raises(ValueError):
+        fit_backlash(0.02 * torque, torque, rising=np.ones_like(torque))

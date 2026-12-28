@@ -7,19 +7,19 @@
 // needs and plain Commander lacks:
 //
 //   BI          info: fw, board, pole pairs, current limits, sensors fitted
-//   BF          fast values: iq;iq_setpoint;velocity;angle   (A, A, rad/s, rad
-//   at the motor) BS          status:
-//   vbus;driver_temp;motor_temp;motor_status;faults;enabled BW<s> watchdog
-//   timeout in seconds (0 = off): the motor switches off when the app goes
-//   quiet BK          feed the watchdog BO<rad/s>   overspeed trip (0 = off):
-//   SimpleFOC doesn't limit the speed in torque mode BC          clear the
-//   faults (replies with those that remain) BA          re-run the sensor
-//   alignment (the motor turns: keep the output free)
+//   BF          iq;iq_setpoint;velocity;angle  (A, A, rad/s, rad at the motor)
+//   BS          vbus;driver_temp;motor_temp;motor_status;faults;enabled
+//   BW<s>       watchdog timeout in seconds (0 = off)
+//   BK          feed the watchdog
+//   BO<rad/s>   overspeed trip (0 = off)
+//   BC          clear faults while off and reply with those remaining
+//   BA          re-run alignment (the motor turns, keep the output free)
 //
-// Needs the Arduino "Simple FOC" library 2.3.0 or newer (Library Manager) and
+// Tested with the Arduino "Simple FOC" library 2.4.0 (Library Manager) and
 // the ESP32 board package. Setup guide: docs/simplefoc.md in the app's folder.
 
 #include <SimpleFOC.h>
+#include <errno.h>
 
 // ================================================================================================
 // CONFIGURE FOR YOUR BOARD, MOTOR AND SENSOR
@@ -28,7 +28,9 @@
 // https://community.simplefoc.com/t/does-anybody-has-schematics-and-code-example-on-this-20a-ali-board/6398/4
 // Verify the PCB revision before flashing a different board.
 // ================================================================================================
-#define BOARD_PINS_CHECKED 1
+#ifndef BOARD_PINS_CHECKED
+#define BOARD_PINS_CHECKED 0
+#endif
 
 #define BOARD_NAME "ESP32 FOC 20A V1.1"
 #define SERIAL_BAUD 115200 // the app's Connect page must use the same rate
@@ -38,8 +40,7 @@
 #define POLE_PAIRS 11            // BE4108: 22 magnets = 11 pole pairs
 #define PHASE_RESISTANCE 0.193  // ohm, measured phase resistance
 #define MOTOR_KV 380             // rpm/V, if you know it (else NOT_SET)
-#define ALIGN_VOLTAGE                                                          \
-  0.5 // V for sensor alignment: start conservatively after the driver failure.
+#define ALIGN_VOLTAGE 0.5 // V for sensor alignment. Review for your hardware before enabling.
 // Low-pass filters for mechanical vibration and current-sense switching noise.
 // Increase these values for more filtering, at the cost of response delay.
 #define VELOCITY_FILTER_TF 0.01 // s: velocity feedback filter
@@ -73,6 +74,9 @@
 // ------------------------------------------------------------
 // #define SENSOR_AS5600               // I2C magnetic encoder
 #define SENSOR_AS5047 // SPI magnetic encoder
+#if defined(SENSOR_AS5600) && defined(SENSOR_AS5047)
+#error "Select only one position sensor."
+#endif
 #if defined(SENSOR_AS5600)
 #define PIN_SDA 21 // AS5600 SDA on P2
 #define PIN_SCL 22 // AS5600 SCL on P2
@@ -85,7 +89,7 @@
 // --------------------------------------------------------
 #define PIN_VBUS -1 // ADC pin on a divider from the supply
 #define VBUS_DIVIDER                                                           \
-  11.0 // supply volts per volt at the pin, e.g. 100k/10k = 11
+  11.0 // placeholder only. Match the actual divider and both thresholds before enabling.
 #define VBUS_MIN                                                               \
   10.0 // V: below this the motor is switched off (only if PIN_VBUS is fitted)
 #define VBUS_MAX 38.0 // V: above this too
@@ -101,7 +105,17 @@
     "Set your board's pins in the CONFIGURE block (see docs/simplefoc.md), then set BOARD_PINS_CHECKED to 1."
 #endif
 
-#define FIRMWARE_VERSION "1.1"
+#define FIRMWARE_VERSION "1.2"
+
+// Classic ESP32, 12-bit ADC at 11 dB attenuation. Check the board's actual range and
+// divider independently. A saturated ADC cannot detect a higher supply voltage.
+constexpr int ADC_MIN_MV = 150;
+constexpr int ADC_MAX_MV = 3100;
+static_assert(PIN_VBUS < 0 ||
+              (VBUS_DIVIDER > 0 && VBUS_MIN < VBUS_MAX &&
+               VBUS_MIN * 1000.0 > ADC_MIN_MV * VBUS_DIVIDER &&
+               VBUS_MAX * 1000.0 < ADC_MAX_MV * VBUS_DIVIDER),
+              "Check VBUS_DIVIDER and VBUS_MIN/MAX against the ESP32 ADC range.");
 
 // Faults reported by BS (same bits as the app's controllers/simplefoc.py).
 #define FAULT_WATCHDOG 0x01
@@ -111,6 +125,7 @@
 #define FAULT_OVER_CURRENT 0x10
 #define FAULT_START_UP 0x20
 #define FAULT_OVERSPEED 0x40
+#define FAULT_INVALID_FEEDBACK 0x80
 
 BLDCMotor motor = BLDCMotor(POLE_PAIRS, PHASE_RESISTANCE, MOTOR_KV);
 BLDCDriver3PWM driver =
@@ -133,6 +148,7 @@ Commander command = Commander(Serial);
 const float SENSE_RANGE_A = 1.65f / (SHUNT_OHM * AMP_GAIN);
 const float MAX_CURRENT = min((float)HARD_CURRENT_LIMIT, 0.9f * SENSE_RANGE_A);
 
+bool driver_ready = false;
 bool current_sense_ready = false;
 bool current_sense_aligned = false;
 uint8_t faults = 0;
@@ -143,7 +159,7 @@ uint16_t overspeed_loops = 0;
 uint16_t over_current_loops = 0;
 uint16_t hard_oc_loops = 0;
 uint32_t stall_high_v_since_ms = 0;
-uint32_t velocity_settle_until_ms = 0;
+uint32_t enabled_at_ms = 0;
 float vbus = SUPPLY_VOLTAGE;
 float driver_temp = NAN;
 float motor_temp = NAN;
@@ -166,19 +182,37 @@ bool is_get(const char *value) {
   return value[0] == '\n' || value[0] == '\r' || value[0] == '\0';
 }
 
+// A bad value must never turn a protection off, as atof("bad") == 0 would.
+bool parse_limit(const char *text, float &value) {
+  char *end = nullptr;
+  errno = 0;
+  value = strtof(text, &end);
+  return end != text && is_get(end) && errno != ERANGE &&
+         isfinite(value) && value >= 0.0f;
+}
+
 // --- sensors
 // -----------------------------------------------------------------------------------
-float read_ntc(int pin) {
+float sensor_millivolts(int pin) {
+  // Calibrated millivolts at full scale may be well below the 3.3 V supply.
+  int raw = analogRead(pin);
+  if (raw == 0 || raw >= 4095)
+    return NAN;
   float mv = analogReadMilliVolts(pin);
-  if (mv <= 1.0f || mv >= 3299.0f)
-    return NAN;                             // open or shorted
+  return mv > ADC_MIN_MV && mv < ADC_MAX_MV ? mv : NAN;
+}
+
+float read_ntc(int pin) {
+  float mv = sensor_millivolts(pin);
+  if (!isfinite(mv))
+    return NAN;
   float r = 10000.0f * mv / (3300.0f - mv); // NTC to GND, 10k to 3.3 V
   return 1.0f / (logf(r / 10000.0f) / NTC_BETA + 1.0f / 298.15f) - 273.15f;
 }
 
 void read_slow_sensors() {
   if (PIN_VBUS >= 0)
-    vbus = analogReadMilliVolts(PIN_VBUS) / 1000.0f * VBUS_DIVIDER;
+    vbus = sensor_millivolts(PIN_VBUS) / 1000.0f * VBUS_DIVIDER;
   if (PIN_DRIVER_NTC >= 0)
     driver_temp = read_ntc(PIN_DRIVER_NTC);
   if (PIN_MOTOR_NTC >= 0)
@@ -187,13 +221,31 @@ void read_slow_sensors() {
 
 // --- safety
 // ------------------------------------------------------------------------------------
+void reset_drive_values() {
+  // With the motor disabled, loopFOC() and move() leave their previous values in place.
+  motor.target = 0.0f;
+  motor.current_sp = 0.0f;
+  motor.current.q = motor.current.d = 0.0f;
+  motor.voltage.q = motor.voltage.d = 0.0f;
+}
+
+void stop_output() {
+  if (driver_ready)
+    motor.disable();
+  reset_drive_values();
+}
+
 void trip(uint8_t fault) {
   faults |= fault;
-  motor.disable();
+  stop_output();
 }
 
 uint8_t check_conditions() {
   uint8_t found = 0;
+  if ((PIN_DRIVER_NTC >= 0 && !isfinite(driver_temp)) ||
+      (PIN_MOTOR_NTC >= 0 && !isfinite(motor_temp)) ||
+      (PIN_VBUS >= 0 && !isfinite(vbus)))
+    found |= FAULT_INVALID_FEEDBACK;
   if (PIN_VBUS >= 0 && vbus < VBUS_MIN)
     found |= FAULT_UNDER_VOLTAGE;
   if (PIN_VBUS >= 0 && vbus > VBUS_MAX)
@@ -201,6 +253,11 @@ uint8_t check_conditions() {
   if (driver_temp > TEMP_LIMIT || motor_temp > TEMP_LIMIT)
     found |= FAULT_OVER_TEMPERATURE;
   return found;
+}
+
+bool ready_to_run() {
+  return driver_ready && current_sense_ready && current_sense_aligned &&
+         motor.motor_status == FOCMotorStatus::motor_ready;
 }
 
 void safety() {
@@ -219,16 +276,25 @@ void safety() {
     stall_high_v_since_ms = 0;
     return;
   }
-  // Watchdog: allow 500ms grace margin so brief OS/USB serial jitter doesn't trip it
-  if (watchdog_ms && now - last_feed_ms > (watchdog_ms + 500))
+  // Only explicit BK heartbeats renew the configured timeout. Unsigned elapsed time
+  // also works across the millis() rollover.
+  if (watchdog_ms && now - last_feed_ms >= watchdog_ms) {
     trip(FAULT_WATCHDOG);
+    return;
+  }
+  if (!isfinite(motor.shaft_velocity) || !isfinite(motor.shaft_angle)) {
+    trip(FAULT_INVALID_FEEDBACK);
+    return;
+  }
 
-  // Overspeed: require sustained speed above limit (~15-20ms) instead of a single noise glitch.
+  // The host has already included the overspeed margin in BO. Retain the noise debounce.
   // This check remains active immediately after enabling; startup filtering must not hide a runaway.
-  if (overspeed_rad_s > 0 && fabsf(motor.shaft_velocity) > (1.15f * overspeed_rad_s)) {
+  if (overspeed_rad_s > 0 && fabsf(motor.shaft_velocity) > overspeed_rad_s) {
     overspeed_loops++;
-    if (overspeed_loops > 60)
+    if (overspeed_loops > 60) {
       trip(FAULT_OVERSPEED);
+      return;
+    }
   } else {
     overspeed_loops = 0;
   }
@@ -245,6 +311,11 @@ void safety() {
   const float over_current_trip =
       min(1.5f * MAX_CURRENT, 0.98f * SENSE_RANGE_A);
   const float i_mag = hypotf(motor.current.q, motor.current.d);
+  if (!isfinite(i_mag) || !isfinite(motor.current_sp) ||
+      !isfinite(motor.voltage.q) || !isfinite(motor.voltage.d)) {
+    trip(FAULT_INVALID_FEEDBACK);
+    return;
+  }
   if (i_mag > over_current_trip) {
     over_current_loops++;
     if (over_current_loops > 80)
@@ -269,40 +340,81 @@ void safety() {
     stall_high_v_since_ms = 0;
   }
 
-  if (faults)
-    motor.disable();
 }
 
 // --- commands
 // ----------------------------------------------------------------------------------
 void do_motor(char *cmd) {
-  last_feed_ms = millis(); // Any incoming motor command proves communication is alive
-  if (cmd[0] == 'E' && !is_get(cmd + 1) && atof(cmd + 1) != 0)
-    velocity_settle_until_ms = last_feed_ms + VELOCITY_STARTUP_SETTLE_MS;
-  // Never switch on with faults, and never above the current the sensors can
-  // measure.
-  if (faults && cmd[0] == 'E' && !is_get(cmd + 1) && atof(cmd + 1) != 0) {
-    char off[] = "E0\n";
-    command.motor(&motor, off);
+  if (cmd[0] == 'E' && !is_get(cmd + 1)) {
+    // Only an explicit ME1 can enable the gate driver. Re-read the sensors even
+    // if the last 50 ms poll was good. A failed driver must not receive PWM calls.
+    bool enable = cmd[1] == '1' && is_get(cmd + 2);
+    if (enable) {
+      read_slow_sensors();
+      faults |= check_conditions();
+      if (!ready_to_run())
+        faults |= FAULT_START_UP;
+      if (watchdog_ms && (uint32_t)(millis() - last_feed_ms) >= watchdog_ms)
+        faults |= FAULT_WATCHDOG;
+    }
+    if (!enable || faults) {
+      stop_output();
+      if (talking()) {
+        reply_start('E');
+        Serial.println(0);
+      }
+      return;
+    }
+    enabled_at_ms = millis();
+  }
+  // Commander's blocking routines bypass the bench interlocks. FC (tuning)
+  // can also start motor characterisation if the inductance is unknown.
+  if (cmd[0] == 'F' && (cmd[1] == 'R' || cmd[1] == 'P' || cmd[1] == 'C')) {
+    if (talking()) {
+      reply_start('F');
+      reply_start(cmd[1]);
+      Serial.println("err");
+    }
     return;
   }
-  if (cmd[0] == 'L' && cmd[1] == 'C' && !is_get(cmd + 2) &&
-      atof(cmd + 2) > MAX_CURRENT) {
-    char limited[20];
-    snprintf(limited, sizeof(limited), "LC%.3f\n", MAX_CURRENT);
-    command.motor(&motor, limited);
-    return;
+  if (cmd[0] == 'L' && cmd[1] == 'C' && !is_get(cmd + 2)) {
+    float requested;
+    if (!parse_limit(cmd + 2, requested) || requested <= 0.0f) {
+      trip(FAULT_INVALID_FEEDBACK);
+      if (talking()) {
+        reply_start('L');
+        reply_start('C');
+        Serial.println("err");
+      }
+      return;
+    }
+    if (requested > MAX_CURRENT) {
+      motor.updateCurrentLimit(MAX_CURRENT);
+      char query[] = "LC\n";
+      command.motor(&motor, query);
+      return;
+    }
   }
   command.motor(&motor, cmd);
+  // Commander also accepts a current limit as an extra velocity/angle argument.
+  if (!isfinite(motor.target) || !isfinite(motor.current_limit) ||
+      motor.current_limit <= 0.0f) {
+    trip(FAULT_INVALID_FEEDBACK);
+  } else if (motor.current_limit > MAX_CURRENT) {
+    motor.updateCurrentLimit(MAX_CURRENT);
+  }
 }
 
 void do_bench(char *cmd) {
-  last_feed_ms = millis(); // Any incoming bench command (e.g. fast telemetry BF) feeds the watchdog
   char sub = cmd[0];
   const char *value = cmd + 1;
   if (!talking())
     return;
   reply_start(sub);
+  if (sub != 'W' && sub != 'O' && !is_get(value)) {
+    Serial.println("err");
+    return;
+  }
   switch (sub) {
   case 'I':
     Serial.print("fw=" FIRMWARE_VERSION ";board=" BOARD_NAME ";pp=");
@@ -326,7 +438,8 @@ void do_bench(char *cmd) {
     Serial.print(';');
     number(motor.current_sp);
     Serial.print(';');
-    number(millis() < velocity_settle_until_ms ? 0.0f : motor.shaft_velocity);
+    number(motor.enabled && (uint32_t)(millis() - enabled_at_ms) < VELOCITY_STARTUP_SETTLE_MS
+               ? 0.0f : motor.shaft_velocity);
     Serial.print(';');
     number(motor.shaft_angle);
     Serial.println();
@@ -346,8 +459,13 @@ void do_bench(char *cmd) {
     break;
   case 'W':
     if (!is_get(value)) {
-      float seconds = atof(value);
-      watchdog_ms = seconds > 0 ? (uint32_t)(seconds * 1000.0f) : 0;
+      float seconds;
+      if (!parse_limit(value, seconds) || (seconds > 0 && seconds < 0.001f) ||
+          round(seconds * 1000.0) > UINT32_MAX) {
+        Serial.println("err");
+        break;
+      }
+      watchdog_ms = (uint32_t)round(seconds * 1000.0);
       last_feed_ms = millis();
     }
     number(watchdog_ms / 1000.0f);
@@ -358,48 +476,57 @@ void do_bench(char *cmd) {
     Serial.println(1);
     break;
   case 'O':
-    if (!is_get(value))
-      overspeed_rad_s = max(0.0f, (float)atof(value));
+    if (!is_get(value)) {
+      float speed;
+      if (!parse_limit(value, speed)) {
+        Serial.println("err");
+        break;
+      }
+      overspeed_rad_s = speed;
+    }
     number(overspeed_rad_s);
     Serial.println();
     break;
   case 'C':
     read_slow_sensors();
-    faults = check_conditions();
-    if (motor.motor_status != FOCMotorStatus::motor_ready)
-      faults |= FAULT_START_UP;
-    motor.current.q = 0.0f;
-    motor.current.d = 0.0f;
-    motor.current_sp = 0.0f;
-    motor.voltage.q = 0.0f;
-    motor.voltage.d = 0.0f;
+    if (!motor.enabled) {
+      faults = check_conditions();
+      if (!ready_to_run())
+        faults |= FAULT_START_UP;
+      reset_drive_values();
+    }
     Serial.println((int)faults);
     break;
   case 'A': {
-    motor.disable();
-    watchdog_ms = 0;
-    motor.target = 0;
+    read_slow_sensors();
+    faults |= check_conditions();
+    if (!driver_ready || !current_sense_ready)
+      faults |= FAULT_START_UP;
+    if (motor.enabled || !current_sense_ready || !driver_ready ||
+        (faults & ~FAULT_START_UP)) {
+      Serial.println(0);
+      break;
+    }
+    stop_output();
     // Let SimpleFOC determine the sensor direction relative to the phase order.
     // Encoder rotation direction alone is not sufficient for safe commutation.
     motor.sensor_direction = Direction::UNKNOWN;
     motor.zero_electric_angle = NOT_SET;
     SimpleFOCDebug::enable(NULL);
     // Only skip current-sense alignment if it has already succeeded; avoid double gain inversion.
-    motor.linkCurrentSense((current_sense_ready && !current_sense_aligned)
-                               ? &current_sense
-                               : nullptr);
+    motor.linkCurrentSense(current_sense_aligned ? nullptr : &current_sense);
     motor.enable(); // re-enable gate driver so initFOC() can actually energize the phases
     int ok = motor.initFOC();
-    motor.linkCurrentSense(current_sense_ready ? &current_sense : nullptr);
-    if (ok && current_sense_ready)
+    motor.linkCurrentSense(&current_sense);
+    stop_output();
+    if (ok)
       current_sense_aligned = true;
     SimpleFOCDebug::enable(&Serial);
-    motor.disable();
-    if (ok)
-      faults &= ~FAULT_START_UP;
-    else
+    read_slow_sensors();
+    faults = check_conditions();
+    if (!ok || !ready_to_run())
       faults |= FAULT_START_UP;
-    Serial.println(ok ? 1 : 0);
+    Serial.println(faults ? 0 : 1);
     break;
   }
   default:
@@ -407,14 +534,23 @@ void do_bench(char *cmd) {
   }
 }
 
-void on_motor(char *cmd) { do_motor(cmd); }
-void on_bench(char *cmd) { do_bench(cmd); }
-
 // --- setup and loop
 // ----------------------------------------------------------------------------
 void setup() {
+  // The documented board has an active-high gate enable.
+  pinMode(PIN_ENABLE, OUTPUT);
+  digitalWrite(PIN_ENABLE, LOW);
   Serial.begin(SERIAL_BAUD);
-  SimpleFOCDebug::enable(&Serial); // start-up messages; the app skips them
+  SimpleFOCDebug::enable(&Serial);
+  // Keep diagnostics available even after a failed initialisation.
+  command.add('M', do_motor, "motor");
+  command.add('B', do_bench, "bench");
+  read_slow_sensors();
+  faults = check_conditions();
+  if (faults) {
+    faults |= FAULT_START_UP;
+    return;
+  }
 
 #if defined(SENSOR_AS5600)
   Wire.begin(PIN_SDA, PIN_SCL);
@@ -428,7 +564,12 @@ void setup() {
 
   driver.voltage_power_supply = SUPPLY_VOLTAGE;
   driver.voltage_limit = SUPPLY_VOLTAGE;
-  driver.init();
+  driver_ready = driver.init() != 0;
+  if (!driver_ready) {
+    digitalWrite(PIN_ENABLE, LOW);
+    faults |= FAULT_START_UP;
+    return;
+  }
   motor.linkDriver(&driver);
   current_sense.linkDriver(&driver);
 
@@ -455,30 +596,33 @@ void setup() {
   motor.LPF_current_q.Tf = CURRENT_FILTER_TF;
   motor.LPF_current_d.Tf = CURRENT_FILTER_TF;
 
-  motor.init();
+  if (!motor.init()) {
+    trip(FAULT_START_UP);
+    return;
+  }
   current_sense_ready = current_sense.init() != 0;
-  current_sense_aligned = false;
-  if (current_sense_ready)
-    motor.linkCurrentSense(&current_sense);
-  // Determine direction relative to the installed phase sequence during alignment.
-  motor.sensor_direction = Direction::UNKNOWN;
-  int foc_ok = motor.initFOC();
-  if (foc_ok && current_sense_ready)
-    current_sense_aligned = true;
-  if (!foc_ok)
-    faults |= FAULT_START_UP;
-  motor.target = 0;
-  motor.disable(); // the app switches it on
-
-  command.add('M', on_motor, "motor");
-  command.add('B', on_bench, "bench");
   read_slow_sensors();
+  faults |= check_conditions();
+  if (!current_sense_ready || faults) {
+    trip(FAULT_START_UP);
+    return;
+  }
+  motor.linkCurrentSense(&current_sense);
+  motor.sensor_direction = Direction::UNKNOWN;
+  current_sense_aligned = motor.initFOC() != 0;
+  stop_output();
+  if (!ready_to_run())
+    faults |= FAULT_START_UP;
+  read_slow_sensors();
+  faults |= check_conditions();
   last_feed_ms = millis();
 }
 
 void loop() {
-  motor.loopFOC();
-  motor.move(); // no argument: the target is what Commander set
-  safety();
+  if (driver_ready && current_sense_ready) {
+    motor.loopFOC();
+    motor.move(); // Commander supplies the target
+    safety();
+  }
   command.run();
 }

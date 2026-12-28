@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 
 from ..odrive_api import AxisState, ControlMode, InputMode
+from .sim_serial import SimulatedPort
 from .simulator import SimulatedODrive
 
 TWO_PI = 2.0 * math.pi
@@ -23,7 +24,7 @@ MODULATION_RATIO = {0: 0.5, 1: 1.0 / math.sqrt(3), 2: 0.5, 3: 0.5}
 _ODRIVE_MODE = {0: ControlMode.TORQUE, 1: ControlMode.VELOCITY, 2: ControlMode.POSITION}
 
 
-class SimulatedSimpleFOCBoard:
+class SimulatedSimpleFOCBoard(SimulatedPort):
     """Implements the subset of the pyserial ``Serial`` API that CommanderLink uses."""
 
     def __init__(
@@ -39,17 +40,12 @@ class SimulatedSimpleFOCBoard:
         has_get_all: bool = True,          # MMG7 (older SimpleFOC versions answer err)
         port: str = "SIM-SIMPLEFOC",
     ):
-        self.sim = sim
-        self.port = port
-        self.is_open = True
+        super().__init__(sim, port)
         self.bench = bench
         self.letter = motor_letter
         self.has_get_all = has_get_all
         self.verbose = 2                   # Commander starts user-friendly
         self.decimals = 3
-        self.received_lines: list[str] = []
-        self._from_host = bytearray()
-        self._to_host = bytearray()
 
         a = sim.actuator
         self.motion = 0
@@ -94,28 +90,6 @@ class SimulatedSimpleFOCBoard:
                 self.received_lines.append(line)
                 self._run(line)
         return len(data)
-
-    def readline(self) -> bytes:
-        if not self.is_open:
-            raise OSError("port is closed")
-        idx = self._to_host.find(b"\n")
-        if idx < 0:
-            data = bytes(self._to_host)
-            self._to_host.clear()
-            return data
-        line = bytes(self._to_host[:idx + 1])
-        del self._to_host[:idx + 1]
-        return line
-
-    def reset_input_buffer(self) -> None:
-        self._to_host.clear()
-
-    def close(self) -> None:
-        self.is_open = False
-
-    def inject_line(self, text: str) -> None:
-        """Output the sketch prints by itself (boot messages, debug prints)."""
-        self._to_host.extend(f"{text}\r\n".encode("ascii"))
 
     # --- Commander -------------------------------------------------------------------------
     def _print(self, text: str) -> None:
@@ -235,7 +209,7 @@ class SimulatedSimpleFOCBoard:
         sub, value_text = cmd[:1], cmd[1:]
         prefix = "B" + sub
         if sub == "I":
-            info = {"fw": "1.0", "board": "simulated ESP32 FOC", "pp": str(self.sim.actuator.pole_pairs),
+            info = {"fw": "1.2", "board": "simulated ESP32 FOC", "pp": str(self.sim.actuator.pole_pairs),
                     "imax": self._num(self.max_current), "isense": self._num(1.5 * self.max_current),
                     "vbus": "measured", "temp": "1", "mtemp": "1" if self.sim.actuator.motor_thermistor else "0",
                     "id": "SIM-0001"}

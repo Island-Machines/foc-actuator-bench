@@ -12,6 +12,7 @@ Only the acquisition worker thread uses a controller.
 
 from __future__ import annotations
 
+import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -94,6 +95,10 @@ class FastReading:
     pos: float
     vel: float
 
+    def __post_init__(self) -> None:
+        if not all(math.isfinite(x) for x in (self.iq, self.pos, self.vel)):
+            raise BackendError("invalid current, position or velocity reading")
+
 
 @dataclass
 class SlowReading:
@@ -141,10 +146,13 @@ class MotorParameters:
     phase_resistance: float | None = None   # ohm
     phase_inductance: float | None = None   # H
     pole_pairs: int | None = None
+    resistance_measured: bool = False
 
 
 def phase_voltage_ratio(modulation_ratio: float, voltage_cap: float | None, vbus: float) -> float:
     """Phase volts per supply volt at ``vbus``: the modulation's share, unless a voltage cap comes first."""
+    if voltage_cap is not None and (not math.isfinite(voltage_cap) or voltage_cap <= 0):
+        return math.nan
     if voltage_cap and vbus and math.isfinite(vbus) and vbus > 0:
         return min(modulation_ratio, voltage_cap / vbus)
     return modulation_ratio
@@ -163,9 +171,6 @@ class MotorController(ABC):
 
     def __init__(self) -> None:
         self.motor_thermistor_enabled = False
-        # The motor's torque constant from Setup [N·m/A]: controllers that take torque in N·m
-        # convert with it when they can't read their own.
-        self.motor_kt: float | None = None
 
     # --- connection ------------------------------------------------------------------------
     @property
@@ -220,7 +225,7 @@ class MotorController(ABC):
 
     @property
     def voltage_cap(self) -> float | None:
-        """A fixed limit on the phase voltage (peak) [V], if the controller has one (SimpleFOC's voltage_limit)."""
+        """Phase voltage limit (peak) [V]. None for no fixed cap, NaN for a missing reading."""
         return None
 
     def phase_voltage_ratio(self, vbus: float) -> float:
@@ -252,7 +257,8 @@ class MotorController(ABC):
         """
 
     @abstractmethod
-    def change_mode(self, mode: ControlMode, *, torque_mode_vel_limit: bool = True) -> None:
+    def change_mode(self, mode: ControlMode, *, torque_mode_vel_limit: bool = True,
+                    should_abort: Callable[[], bool] | None = None) -> None:
         """Switch control mode while the motor is on."""
 
     @abstractmethod
@@ -262,9 +268,15 @@ class MotorController(ABC):
     def disarm(self) -> None:
         """Switch the motor off and zero the setpoints."""
 
-    @abstractmethod
-    def estop(self) -> None:
-        """Best effort: switch the motor off, ignoring communication problems."""
+    def estop(self) -> bool:
+        """Retry a missed stop once. Never infer that the motor stopped from a failed write."""
+        for _ in range(2):
+            try:
+                self.disarm()
+                return True
+            except BackendError as exc:
+                logging.getLogger(__name__).error("%s stop failed: %s", self.name, exc)
+        return False
 
     @abstractmethod
     def set_current(self, amps: float) -> None:

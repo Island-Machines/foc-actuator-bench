@@ -7,6 +7,7 @@ hot. Datasheets give some of these values roughly, and most of the others are gu
 trained on guesses learns to rely on them, and then falls over on the real robot.
 
 The **Simulation model** tab measures these values on the bench and exports them in one file.
+The examples below use the simulator. Their current and speed settings only apply to the virtual actuator.
 
 ![The Simulation model tab](images/model-window.png)
 
@@ -37,8 +38,10 @@ What the values mean to a simulator:
   so measure it first.
 - **Peak torque** is the most the joint gives for a moment: torque per amp × the peak current the
   robot's drivers allow.
-- **Continuous current** is the current the motor can hold forever without passing its temperature
-  limit. Above it, it can only work in bursts.
+- **Continuous current** estimates the steady current at the chosen motor temperature limit
+  under the test's cooling conditions. The estimate can exceed the driver's peak current. In
+  that case the overview and exported note flag the difference and preserve the thermal estimate.
+  Check the driver’s continuous rating and verify both limits independently.
 - **No-load speed** is the speed at which the motor runs out of voltage and gives no more torque.
   **Corner speed** is the speed up to which it still gives full torque. Between the two, the torque
   falls. These two usually limit running and jumping more than the torque does.
@@ -74,13 +77,15 @@ You need:
   temperature, which describes the driver, not the motor.
 
 In **Setup**, make one profile per actuator and enter its values, including the controller it is
-on. Set **Max output speed** to about 1.5 times the no-load speed you expect: the no-load speed
-test can't go faster than this limit.
+on. Use a separate profile for simulator work. Choose **Max output speed** within the verified
+limits of the whole rig and allow for overshoot. Review [Safety](../README.md#safety) before
+running a test.
 
 ## The order to run the tests
 
-Run them on one profile per actuator type, in this order. Every result is saved on the profile as
-soon as a test finishes, so you can stop and continue another day.
+Run them on one profile per actuator type, in this order. A successful test replaces its previous
+result on the profile. An aborted test can leave a partial result folder but does not replace the
+last successful model value. Check result dates when resuming a session.
 
 1. **Gear ratio check.** Every value at the output depends on the ratio.
 2. **Calibration** (the existing Calibration tab). Every torque reading after this uses the measured
@@ -105,8 +110,9 @@ Then open **Overview and export**, enter your robot's values and export the mode
 3. Press **Start counting**, turn the output that many turns until the marks line up again, and
    press **Done**.
 
-The result shows the measured ratio and how far it is from the one in Setup. If it differs by more
-than a fraction of a percent, correct the gear ratio in Setup before going on.
+The result shows the measured ratio and how far it is from the one in Setup. The model uses the
+measured ratio for speed calculations. Live conversions still use Setup. If they differ by more
+than a fraction of a percent, check the ratio, correct Setup and repeat affected tests.
 
 **If the gearbox can't be turned by hand:** use Manual control in Position mode, set the angle
 target 360° further on, and check that the marks line up after one output turn.
@@ -176,8 +182,9 @@ more precise.
 
 **Result:** inertia at the output (the simulator's armature), the same at the motor (divided by the
 gear ratio squared, to compare with the rotor's datasheet inertia), the spread between the three
-frequencies, and the spring-like load. A spread above 15 % means something rubs or hangs on the
-output.
+frequencies, and the spring-like load. A spread above 15% suggests checking for rubbing or a
+hanging load. If the attached inertia would leave a zero or negative actuator inertia, the test
+rejects the fit.
 
 **Stops by itself** if the output swings more than twice as far as asked.
 
@@ -200,14 +207,21 @@ the sketch's values or those in Setup), the app then works out:
 - the **corner speed** at that voltage and the peak current: the fastest the joint turns while still
   giving full torque.
 
-**Set up:** nothing on the output, which must spin freely for many turns in both directions. Set
-Max output speed in Setup above the speed you expect, about 1.5 times: the test can't go faster.
+Remove everything from the output. It must spin freely for many turns in both directions. The
+test needs a command above the expected no-load speed. If that would exceed the rig's ratings,
+leave this measurement out. The controller's electrical parameters take precedence over Setup.
+A nonzero phase inductance requires a known pole-pair count. Unknown resistance or inductance
+contributes zero to the calculation. The app checks the supply voltage and driver voltage
+settings before it enables the motor. A plain Commander sketch lacks the supply reading.
+A configured supply voltage on a SimpleFOC board is an assumption that can affect every
+derived speed. Losing the voltage reading during a run ends the test.
 
 **Result:** the no-load speed at the test's supply voltage, the supply voltage, the no-load current
-and the motor's Kt from its back-EMF. If the motor reached the speed limit first, the test says so:
-raise Max output speed and run it again.
+and the motor's Kt from its back-EMF. If the motor reached the speed limit first, the test reports
+that the no-load speed remains unknown. A plateau can also come from mechanical load, current
+limiting or speed-loop tuning. Check the trace before trusting a voltage-limited fit.
 
-**Stops by itself** if the output doesn't turn (current near the limit but no speed).
+The test rejects stalled or reversed motion even when the measured current is low.
 
 ## Backlash test
 
@@ -252,11 +266,13 @@ with a cold motor. Use the motor's temperature sensor.
 **Settings:** *Test current* (close to what you expect the joint to hold), *Stop at* (the motor's
 temperature limit: check its winding insulation class), *Run for at most*.
 
-**Result:** continuous current and torque, the heating time constant, and the temperature it would
-settle at. If the test was shorter than the time constant, the result is an estimate: run it
-longer, or at a higher current, for a firmer number.
+The fit estimates a heating time constant and steady temperature. A short run can make the
+extrapolation unreliable. Only a motor sensor can produce a motor continuous current, torque or
+time-to-limit estimate. A driver-only fit is labeled and retained in `extra.thermal`. An older
+result with no sensor label also stays out of the motor rating.
 
-**Stops by itself** at the temperature limit, at the time limit, or if the arm moves.
+The test requests a stop at the temperature or time limit, if the arm moves too far, or if
+the selected temperature reading becomes unavailable. Watch the rig throughout the test.
 
 ## Overview and export
 
@@ -274,12 +290,16 @@ The table lists every value, its result and where it came from:
 
 - **✔ measured**: from a test on this actuator.
 - **✔ from measurements**: calculated from measured values (peak torque, corner speed).
+- **▲ simulator** or **▲ calculated with simulator data** marks simulated inputs.
 - **▲ from Setup**: typed in from a datasheet, not measured.
 - **○ not measured**: no test has run yet.
 
-**Export simulation model…** saves a JSON file. Its `actuator_type` block holds only measured
-values, so it never replaces a simulator's numbers with guesses. **Copy actuator_type** copies just
-that block.
+**Export simulation model…** saves a JSON file. Its `actuator_type` block includes measured values
+and calculations based on them. The `measured` list includes both kinds for compatibility.
+Check `values[].source` for the distinction. **Copy actuator_type** copies just that block.
+A disabled calibration contributes no measured torque constant. The overview marks simulator
+results, and the export lists them in the note. Older results may lack origin information,
+so verify their source before reuse.
 
 The file also holds:
 
@@ -287,14 +307,13 @@ The file also holds:
 - `values`: every value with its source;
 - `extra`: the motor's electrical constants, the full torque-speed curve, the gearbox efficiency
   worked out from the back-EMF, the thermal fit and how long the peak current can last;
-- `tests`: every test's result with its date.
+- `tests` contains the latest saved model test summaries, with dates and the source of new runs.
 
 ## Limitations
 
-- **The controller measures current, not torque.** The calibration turns current into torque with a
-  few percent accuracy at the loads it was done with. At much higher currents motors saturate, so
-  the real peak torque can be lower than the calculation; only a calibration with heavy weights, or
-  a load cell, shows this.
+- **Torque is inferred from current.** Check the calibration against independent loads within
+  the verified ratings of the bench. At higher currents, saturation can reduce the delivered
+  torque below the extrapolation.
 - **`torque_constant` and `peak_torque` are before gearbox friction.** `frictionloss` and `damping` are
   measured without a load, but some gearboxes rub harder as the load grows. Luma-1's 36:1 cycloidal
   actuator makes 65.5 N·m at 22 A by calibration, and about 41 N·m of it reaches the output. For such a
@@ -315,37 +334,40 @@ The file also holds:
   on the gearbox; the test measures it unloaded at room temperature.
 - **Backlash and stiffness are seen through the motor's encoder.** They include everything between
   the motor and the clamp: gearbox, bearings, output flange and the clamp itself.
-- **The thermal test heats a stalled motor.** At standstill the current flows mostly through one or
-  two phases, so they get hotter than in a turning motor. The continuous current is therefore on the
-  safe side for a walking robot. With only the driver's temperature, it describes the driver, not
-  the motor.
+- **The thermal test heats a stalled motor.** Phase heating, cooling and duty cycle can differ
+  in a moving robot. Check the estimate under the intended operating conditions. A driver
+  temperature reading alone cannot establish a winding temperature limit.
 - **What the bench can't measure:** the control delay of the robot's own communication (CAN bus,
   computer) and the robot's battery sag under load. Measure those on the robot.
 
 ## How accurate it is
 
-In the simulator, where the true values are known, the tests recover them on actuators from 9:1 to
-54:1, including ones the size of Luma-1's (36:1 with heavy friction, 54.5:1 with a light rotor):
+This example compares the screenshots above with the virtual actuator's known inputs. It uses
+the simulated ODrive with a 9:1 gearbox, 100 KV, 24 V and a three-point weight calibration.
+The results vary with noise, timing and test settings. They illustrate one run.
 
-| Value | Error in the simulator |
-|---|---|
-| Friction, damping | 1 %, 3 % |
-| Reflected inertia | 2 % |
-| Back-EMF constant, no-load speed | under 1 % |
-| Backlash, stiffness | 0.01°, 1 % |
-| Continuous current | under 1 % |
+| Value | Simulator input or prediction | Example result |
+|---|---:|---:|
+| Output torque per amp (N·m/A) | 0.7034 | 0.7017 |
+| Coulomb friction (N·m) | 0.1500 | 0.1505 |
+| Viscous damping (N·m·s/rad) | 0.02000 | 0.01924 |
+| Reflected inertia including the hub (kg·m²) | 0.01022 | 0.01011 |
+| Motor Kt from back-EMF (N·m/A) | 0.086835 | 0.08684 |
+| Backlash (degrees) | 0.20 | 0.20 |
+| Gearbox stiffness (N·m/rad) | 1500 | 1493 |
+| Continuous current at 80 °C (A) | 16.58 | 16.61 |
 
-That last number flatters the thermal test: the simulated motor heats like one simple body, but a
-real one doesn't. Its windings heat quickly and its housing slowly, so a short test sees only the
-fast part and overestimates the continuous current. Run it for at least one time constant (the app
-says when it was shorter).
-
-On real hardware, the torque scale usually dominates: everything measured in N·m is as accurate as
-the torque per amp, so do the calibration first, with heavy weights.
+The thermal example uses 15 simulated minutes at 12 A. The simulator has one heating time
+constant. Real windings and housings respond at different rates. A short test can miss slow
+heating and overestimate continuous current. Validate the torque scale and thermal behavior
+independently before relying on the model.
 
 ## Luma-1
 
-Luma-1 uses two actuator types. Make one profile for each:
+The project's two Luma-1 profiles are examples. Verify the ratings and sensor range of each
+actual board first. The [example SimpleFOC firmware](simplefoc.md#what-differs-from-the-odrive)
+caps current commands at 2.97 A with its default shunt and gain, well below the micro profile's
+17.2 A. Do not copy these limits onto that board.
 
 | Setup field | Macro actuator | Micro actuator |
 |---|---|---|

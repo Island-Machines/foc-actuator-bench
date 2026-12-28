@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 
 from ..backends.base import Backend, BackendError, PropertyUnavailable
+from ..control import unsigned_register
 from ..device import (
     ARM_TIMEOUT_S,
     ArmError,
@@ -54,7 +55,7 @@ class ODriveAxis(MotorController):
         self.p = AxisPaths(axis)
         self.kt_device: float | None = None   # the ODrive's torque_constant, read by readiness()
         self._unsupported: set[str] = set()
-        self._original: dict[str, object] = {}
+        self._original: dict[str, float] = {}
         self._changed: set[str] = set()
         self._watchdog_on = False
         self._iq_sign: float = 1.0
@@ -106,15 +107,15 @@ class ODriveAxis(MotorController):
             p.motor_thermistor_enabled, p.motor_thermistor_enabled_legacy,
             p.enable_torque_mode_vel_limit, p.enable_current_mode_vel_limit,
         ])
-        if direction is not None and int(direction) == -1:
-            self._iq_sign = -1.0
+        self._iq_sign = -1.0 if direction == -1 else 1.0
+        if self._iq_sign < 0:
             log.info("ODrive motor.config.direction = -1: aligning Iq sign to mechanical direction")
         if fet_new is None and fet_old is not None:
             self._fet_temp_path = p.fet_temperature_legacy
         if mtherm_new is not None:
-            self.motor_thermistor_enabled = bool(mtherm_new)
+            self.motor_thermistor_enabled = mtherm_new == 1
         elif mtherm_old is not None:
-            self.motor_thermistor_enabled = bool(mtherm_old)
+            self.motor_thermistor_enabled = mtherm_old == 1
             self._motor_temp_path = p.motor_temperature_legacy
         else:
             self.motor_thermistor_enabled = False
@@ -159,39 +160,43 @@ class ODriveAxis(MotorController):
             paths.append(self._motor_temp_path)
         values = self.read_optional(paths)
         vbus, ibus, fet, state, system_error = values[:5]
-        raw = {"system": int(system_error or 0)}
+        raw = {"system": unsigned_register("system", system_error or 0)}
         for (component, _), value in zip(regs.items(), values[5:9]):
-            raw[component] = int(value or 0)
+            if value is None:
+                raise BackendError(f"missing {component} error register")
+            raw[component] = unsigned_register(component, value)
         errors = [flag for component, value in raw.items() for flag in decode_errors(component, value)]
         motor_temp = values[9] if self.motor_thermistor_enabled else None
         return SlowReading(_num(vbus), _num(ibus), _num(fet), _num(motor_temp),
-                           None if state is None else int(state), errors, raw)
+                           None if state is None else unsigned_register("state", state), errors, raw)
 
     def current_state(self) -> int | None:
         (state,) = self.read_optional([self.p.current_state])
-        return None if state is None else int(state)
+        return None if state is None else unsigned_register("state", state)
 
     def readiness(self) -> Readiness:
         self._probe_compat()
         p = self.p
-        state, calibrated, ready, kt, current_lim, vel_limit, vel_gain, vbus = self.read_optional([
+        state, calibrated, ready, kt, current_lim, vel_limit, vel_gain, vbus, direction = self.read_optional([
             p.current_state, p.motor_is_calibrated, p.encoder_is_ready, p.torque_constant,
-            p.current_lim, p.vel_limit, p.vel_gain, SystemPaths.vbus_voltage,
+            p.current_lim, p.vel_limit, p.vel_gain, SystemPaths.vbus_voltage, p.motor_direction,
         ])
-        self.kt_device = float(kt) if kt else None
-        vel_gain = None if vel_gain is None else float(vel_gain)
-        kt_used = self._kt()
+        # On older firmware a new encoder calibration may have reversed motor direction.
+        self._iq_sign = -1.0 if direction == -1 else 1.0
+        self.kt_device = float(kt) if kt is not None and math.isfinite(kt) and kt > 0 else None
+        vel_gain = float(vel_gain) if vel_gain is not None and math.isfinite(vel_gain) and vel_gain > 0 else None
         return Readiness(
-            state=None if state is None else int(state),
-            motor_calibrated=None if calibrated is None else bool(calibrated),
-            encoder_ready=None if ready is None else bool(ready),
+            state=None if state is None else unsigned_register("state", state),
+            motor_calibrated=None if calibrated is None else calibrated == 1,
+            encoder_ready=None if ready is None else ready == 1,
             errors=self.read_errors(),
-            kt_device=None if kt is None else float(kt),
+            kt_device=self.kt_device,
             current_lim=None if current_lim is None else float(current_lim),
             vel_limit=None if vel_limit is None else float(vel_limit),
             vel_gain=vel_gain,
             vbus=None if vbus is None else float(vbus),
-            speed_limiter_gain=vel_gain / kt_used if vel_gain and kt_used else None,
+            speed_limiter_gain=vel_gain / self.kt_device if vel_gain and self.kt_device else None,
+            blocked="" if self.kt_device else "Check the ODrive's torque_constant before switching on.",
         )
 
     def config_snapshot(self) -> dict[str, object]:
@@ -203,9 +208,14 @@ class ODriveAxis(MotorController):
         p = self.p
         resistance, inductance, pole_pairs = self.read_optional([p.phase_resistance, p.phase_inductance,
                                                                  p.pole_pairs])
-        return MotorParameters(float(resistance) if resistance else None,
-                               float(inductance) if inductance else None,
-                               int(pole_pairs) if pole_pairs else None)
+        resistance = _num(resistance)
+        inductance = _num(inductance)
+        pole_pairs = _num(pole_pairs)
+        measured = math.isfinite(resistance) and resistance > 0
+        return MotorParameters(resistance if measured else None,
+                               inductance if math.isfinite(inductance) and inductance > 0 else None,
+                               int(pole_pairs) if pole_pairs.is_integer() and pole_pairs > 0 else None,
+                               resistance_measured=measured)
 
     @property
     def modulation_ratio(self) -> float:
@@ -215,9 +225,7 @@ class ODriveAxis(MotorController):
         """N·m per amp the ODrive uses to turn torque commands into current."""
         if self.kt_device and self.kt_device > 0:
             return self.kt_device
-        if self.motor_kt and self.motor_kt > 0:
-            return self.motor_kt
-        raise BackendError("the ODrive's torque_constant couldn't be read")
+        raise BackendError("the ODrive's torque_constant is missing or invalid")
 
     # --- configuration we may change ---------------------------------------------------------
     def _restorable_paths(self) -> list[str]:
@@ -231,16 +239,28 @@ class ODriveAxis(MotorController):
         self._changed.clear()
 
     def _set(self, path: str, value) -> None:
-        self.backend.write(path, value)
         if path in self._original:
             self._changed.add(path)
+        self.backend.write(path, value)
 
-    def _try_set(self, path: str, value) -> None:
-        """Like _set, for settings that older 0.5.x firmware may not have."""
-        try:
+    def _verify(self, expected: dict[str, float]) -> None:
+        """ASCII writes have no acknowledgement. Check the resulting values in one batch."""
+        values = self.backend.read_many(list(expected))
+        if len(values) != len(expected):
+            raise BackendError("incomplete ODrive settings readback")
+        for path, actual in zip(expected, values):
+            value = expected[path]
+            if path == self.p.torque_constant and actual is not None and math.isfinite(actual) and actual > 0:
+                self.kt_device = float(actual)
+            # The serial firmware prints six fractional digits, cut to nine characters.
+            if (actual is None or not math.isfinite(actual) or (actual == 0) != (value == 0)
+                    or not math.isclose(actual, value, rel_tol=1e-6, abs_tol=5.1e-7)):
+                raise BackendError(f"ODrive did not confirm {path} (requested {value}, read {actual})")
+
+    def _configure(self, settings: dict[str, float]) -> None:
+        for path, value in settings.items():
             self._set(path, value)
-        except PropertyUnavailable as exc:
-            log.info("Skipping %s: %s", path, exc)
+        self._verify(settings)
 
     def restore_config(self) -> None:
         """Put back every setting this session changed (runtime only, nothing is saved)."""
@@ -252,19 +272,12 @@ class ODriveAxis(MotorController):
                 self.backend.write(path, self._original[path])
             except BackendError as exc:
                 log.warning("Could not restore %s: %s", path, exc)
-        try:
-            readback = dict(zip(changed, self.backend.read_many(changed)))
-        except BackendError as exc:
-            log.warning("Could not verify restored settings: %s", exc)
-            return
-        for path in changed:
-            original, now = self._original[path], readback.get(path)
-            if now is None or original is None:
-                continue
-            if isinstance(original, float) and math.isinf(original) and not math.isinf(float(now)):
-                self.backend.write(path, 1e10)  # firmware didn't accept "inf"; use a huge limit instead
-            elif not math.isclose(float(now), float(original), rel_tol=1e-4, abs_tol=1e-6):
-                log.warning("%s is %s after restore (expected %s)", path, now, original)
+        readback = dict(zip(changed, self.backend.read_many(changed)))
+        failed = [path for path in changed if readback.get(path) is None
+                  or not math.isclose(readback[path], self._original[path], rel_tol=1e-6, abs_tol=5.1e-7)]
+        if failed:
+            # If a board rejects "inf", keep the tighter limit and report it.
+            raise BackendError("Unconfirmed ODrive settings: " + ", ".join(failed))
         self._changed.clear()
 
     # --- control ---------------------------------------------------------------------------
@@ -279,20 +292,32 @@ class ODriveAxis(MotorController):
         should_abort: Callable[[], bool] | None = None,
     ) -> None:
         """Enter closed-loop control in ``mode`` without any jump in position or torque."""
-        errors = self.read_errors()
-        if errors:
-            raise ArmError("The ODrive has errors. Clear them first.", errors)
+        slow = self.read_slow()
+        if slow.errors:
+            raise ArmError("The ODrive has errors. Clear them first.", slow.errors)
+        if slow.state not in (AxisState.IDLE, AxisState.CLOSED_LOOP_CONTROL):
+            raise ArmError("Wait for the ODrive to be idle before switching on.")
         p = self.p
-        already_armed = self.current_state() == AxisState.CLOSED_LOOP_CONTROL
+        protections = [p.motor_is_calibrated, p.encoder_is_ready, p.enable_vel_limit, p.enable_overspeed_error]
+        kt, *flags = self.read_optional([p.torque_constant, *protections])
+        self.kt_device = float(kt) if kt is not None and math.isfinite(kt) and kt > 0 else None
+        if self.kt_device is None:
+            raise ArmError("Check the ODrive's torque_constant before switching on.")
+        for path, value in zip(protections, flags):
+            if value is not None and value != 1:
+                raise ArmError(f"Check {path} on the ODrive before switching on.")
+        if should_abort and should_abort():
+            raise ArmError("Stopped while arming.")
         self._prepare_inputs(mode)
-        self._set(p.vel_limit, float(vel_limit))
-        self._try_set(p.torque_lim, float(current_lim) * self._kt())
-        self._try_set(self._torque_vel_limit_path, bool(torque_mode_vel_limit))
-        self._set(p.input_mode, int(InputMode.PASSTHROUGH))
-        self._set(p.control_mode, int(mode))
+        self.set_limits(vel_limit=vel_limit, current_lim=current_lim)
+        self._configure({self._torque_vel_limit_path: bool(torque_mode_vel_limit),
+                         p.input_mode: int(InputMode.PASSTHROUGH), p.control_mode: int(mode)})
         if watchdog_timeout:
             self.enable_watchdog(watchdog_timeout)
-        if already_armed:
+        if should_abort and should_abort():
+            self.disarm()
+            raise ArmError("Stopped while arming.")
+        if slow.state == AxisState.CLOSED_LOOP_CONTROL:
             return
         self.backend.write(p.requested_state, int(AxisState.CLOSED_LOOP_CONTROL))
         deadline = time.monotonic() + ARM_TIMEOUT_S
@@ -314,39 +339,40 @@ class ODriveAxis(MotorController):
     def _prepare_inputs(self, mode: ControlMode) -> None:
         """Set safe setpoints before switching mode: zero torque/speed, hold current position."""
         p = self.p
-        self.backend.write(p.input_torque, 0.0)
-        self.backend.write(p.input_vel, 0.0)
+        inputs = {p.input_torque: 0.0, p.input_vel: 0.0}
         if mode == ControlMode.POSITION:
             pos = self.backend.read(p.pos_estimate)
-            self.backend.write(p.input_pos, float(pos))
+            if not math.isfinite(pos):
+                raise BackendError("invalid hold position")
+            inputs[p.input_pos] = float(pos)
+        self._configure(inputs)
 
-    def change_mode(self, mode: ControlMode, *, torque_mode_vel_limit: bool = True) -> None:
+    def change_mode(self, mode: ControlMode, *, torque_mode_vel_limit: bool = True,
+                    should_abort: Callable[[], bool] | None = None) -> None:
         self._prepare_inputs(mode)
-        self._try_set(self._torque_vel_limit_path, bool(torque_mode_vel_limit))
-        self._set(self.p.control_mode, int(mode))
+        if should_abort and should_abort():
+            raise ArmError("Stopped while changing mode.")
+        self._configure({self._torque_vel_limit_path: bool(torque_mode_vel_limit),
+                         self.p.control_mode: int(mode)})
 
     def set_limits(self, *, vel_limit: float, current_lim: float) -> None:
-        self._set(self.p.vel_limit, float(vel_limit))
-        self._try_set(self.p.torque_lim, float(current_lim) * self._kt())
+        if not all(math.isfinite(x) and x > 0 for x in (current_lim, vel_limit)):
+            raise BackendError("invalid speed or current limit")
+        torque_lim = min(float(current_lim) * self._kt(), self._original.get(self.p.torque_lim, math.inf))
+        self._configure({self.p.vel_limit: float(vel_limit), self.p.torque_lim: torque_lim})
 
     def disarm(self) -> None:
         self.backend.write(self.p.requested_state, int(AxisState.IDLE))
+        # ASCII writes have no success response. Leave the watchdog running until
+        # the state machine has actually put the axis into IDLE.
+        deadline = time.monotonic() + 0.15
+        while self.current_state() != AxisState.IDLE:
+            if time.monotonic() >= deadline:
+                raise BackendError("the ODrive did not confirm idle")
+            time.sleep(0.005)
         self.backend.write(self.p.input_torque, 0.0)
         self.backend.write(self.p.input_vel, 0.0)
         self.disable_watchdog()
-
-    def estop(self) -> None:
-        for _ in range(2):
-            try:
-                self.backend.write(self.p.requested_state, int(AxisState.IDLE))
-                break
-            except BackendError as exc:
-                log.error("E-stop write failed: %s", exc)
-        try:
-            self.backend.write(self.p.input_torque, 0.0)
-            self.disable_watchdog()
-        except BackendError:
-            pass
 
     def set_current(self, amps: float) -> None:
         self.backend.write(self.p.input_torque, float(amps) * self._kt())
@@ -363,14 +389,13 @@ class ODriveAxis(MotorController):
     def enable_watchdog(self, timeout_s: float) -> None:
         """Set the timeout, feed, then enable. The firmware's feed() loads its countdown from the
         current timeout, so feeding before setting it (default 0) would expire it instantly."""
-        try:
-            self._set(self.p.watchdog_timeout, float(timeout_s))
-            self.backend.call(self.p.watchdog_feed)
-            self._set(self.p.enable_watchdog, True)
-            self.backend.call(self.p.watchdog_feed)
-            self._watchdog_on = True
-        except PropertyUnavailable as exc:
-            log.warning("Watchdog not available, continuing without it: %s", exc)
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise BackendError("invalid ODrive watchdog timeout")
+        self._configure({self.p.watchdog_timeout: float(timeout_s)})
+        self.backend.call(self.p.watchdog_feed)
+        self._watchdog_on = True  # even a missed readback may mean the watchdog is now on
+        self._configure({self.p.enable_watchdog: True})
+        self.backend.call(self.p.watchdog_feed)
 
     def feed_watchdog(self) -> None:
         if self._watchdog_on:
@@ -378,8 +403,8 @@ class ODriveAxis(MotorController):
 
     def disable_watchdog(self) -> None:
         if self._watchdog_on:
+            self._configure({self.p.enable_watchdog: False})
             self._watchdog_on = False
-            self._set(self.p.enable_watchdog, False)
 
     @property
     def watchdog_on(self) -> bool:
@@ -407,5 +432,9 @@ class ODriveAxis(MotorController):
 
     def apply_torque_constant(self, kt: float) -> None:
         """Write torque_constant (runtime only, lost on reboot unless saved in odrivetool)."""
+        if not math.isfinite(kt) or kt <= 0:
+            raise BackendError("invalid torque_constant")
+        # A lost reply leaves the conversion unknown, even if the write succeeded.
+        self.kt_device = None
         self.backend.write(self.p.torque_constant, float(kt))
-        self.kt_device = float(kt)
+        self._verify({self.p.torque_constant: float(kt)})

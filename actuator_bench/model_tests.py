@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .control import ControlMode
+from .device import phase_voltage_ratio
 from .identification import (
     FrictionFit,
     FrictionLevel,
@@ -30,8 +32,6 @@ from .identification import (
     motor_from_no_load,
     zero_torque_speed,
 )
-from .control import ControlMode
-from .device import phase_voltage_ratio
 from .procedures import Procedure, ProcedureContext, ProcedureError, arm_for_torque
 from .samples import Sample
 
@@ -94,7 +94,7 @@ class FrictionTest(Procedure):
 
     def start(self, ctx: ProcedureContext, sample: Sample) -> None:
         p = self.p
-        if p.travel_deg <= 0 or p.top_speed <= 0 or p.levels < 2 or p.max_pass_s <= p.settle_s:
+        if p.travel_deg <= 0 or p.top_speed <= 0 or p.levels < 2 or not 0 <= p.settle_s < p.max_pass_s:
             raise ProcedureError("Travel and speed must be positive, with at least two speeds.")
         travel = math.radians(p.travel_deg)
         top = min(p.top_speed, 0.95 * out_speed(ctx, ctx.limits.max_motor_speed), travel / (p.settle_s + 0.4))
@@ -364,13 +364,20 @@ class InertiaTest(Procedure):
                 continue
             if n < 12 * self.p.cycles:
                 self.notes.append(f"{frequency:.2g} Hz: under 12 samples a cycle; a higher sample rate is more precise.")
-            swings.append(analyze_swing(np.array(data["t"]), np.array(data["speed"]), np.array(data["torque"]),
-                                        frequency, torque_t=np.array(data["t_torque"])))
+            try:
+                swings.append(analyze_swing(np.array(data["t"]), np.array(data["speed"]), np.array(data["torque"]),
+                                            frequency, torque_t=np.array(data["t_torque"])))
+            except ValueError as exc:
+                self.notes.append(f"{frequency:.2g} Hz: {exc}")
         if not swings:
             self.finish(False, "No usable swing. " + " ".join(self.notes), self.result(ctx))
             return
         fit = fit_inertia(swings)
         fit.inertia -= self.p.attached_inertia
+        if not math.isfinite(fit.inertia) or fit.inertia <= 0:
+            self.finish(False, "No positive actuator inertia remains. Check the attached inertia and repeat "
+                        "the test with a free output.", self.result(ctx))
+            return
         self.fit = fit
         if fit.spread > 0.15:
             self.notes.append("The frequencies disagree by more than 15 %: check that nothing rubs or hangs on the output.")
@@ -440,16 +447,28 @@ class SpeedTest(Procedure):
         known = ctx.motor_parameters()
         resistance, r_source = _pick(known.phase_resistance, p.phase_resistance, 0.0)
         inductance, l_source = _pick(known.phase_inductance, p.phase_inductance, 0.0)
-        pole_pairs, pp_source = _pick(known.pole_pairs, p.pole_pairs, 7)
+        pole_pairs, pp_source = _pick(known.pole_pairs, p.pole_pairs, 0)
+        if not all(math.isfinite(v) and v >= 0 for v in (resistance, inductance, pole_pairs)):
+            raise ProcedureError("Check the motor resistance, inductance and pole pairs.")
+        if inductance and not pole_pairs:
+            raise ProcedureError("Enter the motor's pole pairs in Setup to use its phase inductance.")
         self.constants = {
             "phase_resistance_ohm": float(resistance),
             "phase_inductance_H": float(inductance),
             "pole_pairs": int(pole_pairs),
-            "resistance_measured": bool(resistance),
+            "resistance_measured": known.resistance_measured and r_source == "controller",
             "phase_resistance_source": r_source,
             "phase_inductance_source": l_source,
             "pole_pairs_source": pp_source,
         }
+        if not math.isfinite(sample.vbus) or sample.vbus <= 0:
+            self.finish(False, f"The {ctx.controller_name} doesn't report its supply voltage as a positive value. "
+                        "The no-load speed test requires it before starting.", self.result(ctx))
+            return
+        modulation, cap = ctx.phase_voltage()
+        ratio = phase_voltage_ratio(modulation, cap, sample.vbus)
+        if not math.isfinite(ratio) or ratio <= 0:
+            raise ProcedureError("Check the driver's phase voltage limit and modulation before the no-load speed test.")
         self.directions = [1, -1] if p.both_directions else [1]
         self._limit = ctx.limits.max_motor_speed
         self._rate = self._limit / p.ramp_s
@@ -468,8 +487,11 @@ class SpeedTest(Procedure):
         if problem:
             self.abort(ctx, problem)
             return
+        if not math.isfinite(sample.vbus) or sample.vbus <= 0:
+            self.abort(ctx, "Lost the supply voltage reading during the speed test.")
+            return
         direction = self.directions[self._index]
-        speed = abs(sample.vel)
+        speed = direction * sample.vel
         t_phase = t - self._phase_t0
         to_rpm = 60.0 / ctx.model.gear_ratio
         self.series["t"].append(t)
@@ -477,6 +499,16 @@ class SpeedTest(Procedure):
         self.series["speed_rpm"].append(sample.vel * to_rpm)
         self.series["current_A"].append(sample.iq)
         self.status.progress = min(0.99, (self._index + min(1.0, t_phase / (self.p.ramp_s + 3.0))) / len(self.directions))
+
+        # A flat trace can also mean a blocked motor or stale feedback. Some
+        # sketches suppress velocity for the first half-second after enabling.
+        if self._phase in ("speeding up", "measuring") and t_phase >= 0.6:
+            if speed < -0.05 * self._command:
+                self.abort(ctx, "The output turns in the wrong direction. Check encoder direction and wiring.")
+                return
+            if speed < 0.05 * self._command:
+                self.abort(ctx, "The output doesn't turn. It must spin freely, with nothing attached, for this test.")
+                return
 
         if self._phase == "speeding up":
             self._command = min(self._rate * t_phase, self._limit)
@@ -492,7 +524,7 @@ class SpeedTest(Procedure):
             span = t - history[0][0]
             lagging = self._command - speed > 0.05 * self._command + 0.05
             flat = span >= 0.4 and speed - history[0][1] < 0.25 * self._rate * span
-            if (lagging and flat) or self._command >= self._limit:
+            if t_phase >= 0.6 and ((lagging and flat) or self._command >= self._limit):
                 self._hold = self._command
                 self._collect = {"speed": [], "current": [], "vbus": []}
                 self._set_phase("measuring", sample)
@@ -504,11 +536,14 @@ class SpeedTest(Procedure):
                 self._collect["vbus"].append(sample.vbus)
             if t_phase >= 0.3 + self.p.hold_s:
                 top = _mean(self._collect["speed"])
+                if top < 0.05 * self._hold:
+                    self.abort(ctx, "The output doesn't turn reliably in the commanded direction.")
+                    return
                 self.runs.append({
                     "direction": direction,
                     "speed_motor_turns_s": top,
                     "current_A": _mean(self._collect["current"]),
-                    "vbus_V": _mean([v for v in self._collect["vbus"] if math.isfinite(v)]),
+                    "vbus_V": _mean(self._collect["vbus"]),
                     "voltage_limited": top < 0.95 * self._hold,
                 })
                 self._set_phase("slowing down", sample)
@@ -526,19 +561,13 @@ class SpeedTest(Procedure):
 
     def _complete(self, ctx: ProcedureContext) -> None:
         ctx.set_velocity_turns(0.0)
-        limited = [r for r in self.runs if r["voltage_limited"] and math.isfinite(r["vbus_V"])]
+        limited = [r for r in self.runs if r["voltage_limited"]]
         gear = ctx.model.gear_ratio
-        if not limited and any(r["voltage_limited"] for r in self.runs):
-            top = max(r["speed_motor_turns_s"] for r in self.runs)
-            self.finish(False, f"The motor topped out at {top / gear * 60:.4g} rpm at the output, but the "
-                               f"{ctx.controller_name} doesn't report its supply voltage, so its back-EMF can't be "
-                               "worked out. The bench firmware for SimpleFOC boards reports it.", self.result(ctx))
-            return
         if not limited:
             top = max((r["speed_motor_turns_s"] for r in self.runs), default=0.0)
-            self.finish(False, f"The motor reached your speed limit ({top / gear * 60:.4g} rpm at the output) before it "
-                               "ran out of voltage, so the no-load speed is higher. Raise Max output speed in Setup "
-                               "and run again.", self.result(ctx))
+            self.finish(False, f"The motor reached your speed limit ({top / gear * 60:.4g} rpm at the output). "
+                               "No-load speed remains unknown. Skip this measurement if a higher speed "
+                               "would exceed the verified ratings of any part of the rig.", self.result(ctx))
             return
         motor_speed = _mean([r["speed_motor_turns_s"] for r in limited]) * TWO_PI
         current = _mean([r["current_A"] for r in limited])
@@ -562,7 +591,7 @@ class SpeedTest(Procedure):
             "zero_torque_speed_rad_s": zero_torque_speed(motor, vbus, ratio) / gear,
             "motor": motor.to_dict(),
         }
-        note = "" if c["resistance_measured"] else " (no phase resistance known, so 0 Ω was used)"
+        note = "" if c["phase_resistance_ohm"] else " (no phase resistance known, so 0 Ω was used)"
         self.finish(True, f"No-load speed {motor_speed / gear:.3g} rad/s at {vbus:.1f} V; back-EMF Kt "
                           f"{motor.kt:.4g} N·m/A{note}.", self.result(ctx))
 
@@ -699,10 +728,10 @@ class ThermalTest(Procedure):
             raise ProcedureError("Run for at least 30 s, with a positive allowed movement.")
         self.sensor = "motor" if ctx.motor_thermistor else "driver"
         start_temp = self._temperature(ctx)
-        if ctx.latest_slow is not None and not math.isfinite(start_temp):
+        if not math.isfinite(start_temp):
             raise ProcedureError(f"The {ctx.controller_name} doesn't report a temperature, so the heating can't be "
                                  "measured. On a SimpleFOC board, set up a temperature sensor in the bench firmware.")
-        if math.isfinite(start_temp) and start_temp >= p.temp_limit_c - 5.0:
+        if start_temp >= p.temp_limit_c - 5.0:
             raise ProcedureError(f"The {self.sensor} is already at {start_temp:.0f} °C. Let it cool down first.")
         self.pos0 = sample.pos
         self.target = ctx.model.output_torque(p.current_a) * (1 if p.direction >= 0 else -1)
@@ -720,22 +749,26 @@ class ThermalTest(Procedure):
         if problem:
             self.abort(ctx, problem)
             return
-        ctx.set_torque_out(self.target * min(1.0, t / 1.0))
         temp = self._temperature(ctx)
-        if t >= 1.5 and t - self._last_record >= 0.5 and math.isfinite(temp):
+        if not math.isfinite(temp):
+            self.abort(ctx, f"Lost the {self.sensor} temperature reading. Check the sensor before retrying.")
+            return
+        if t >= 1.5 and t - self._last_record >= 0.5:
             self._last_record = t
             self.series["t"].append(t)
             self.series["temperature_C"].append(temp)
             self.series["current_A"].append(abs(sample.iq))
         first = self.series["temperature_C"][0] if self.series["temperature_C"] else temp
         limit, duration = self.p.temp_limit_c, self.p.max_duration_s
-        heat = (temp - first) / max(limit - first, 1e-6) if math.isfinite(temp) and math.isfinite(first) else 0.0
+        heat = (temp - first) / max(limit - first, 1e-6)
         self.status.progress = min(0.99, max(t / duration, heat))
-        self.status.phase = f"heating: {temp:.1f} °C" if math.isfinite(temp) else "heating"
-        if math.isfinite(temp) and temp >= limit:
+        self.status.phase = f"heating: {temp:.1f} °C"
+        if temp >= limit:
             self._complete(ctx, f"Reached {limit:g} °C after {t:.0f} s.")
         elif t >= duration:
             self._complete(ctx, f"Ran for {duration:.0f} s.")
+        else:
+            ctx.set_torque_out(self.target * min(1.0, t))
 
     def stop(self, ctx: ProcedureContext) -> None:
         self._complete(ctx, "Stopped by user.")
@@ -752,8 +785,8 @@ class ThermalTest(Procedure):
                        "continuous_current_A": fit.continuous_current(self.p.temp_limit_c)}
         warning = " The test was shorter than the heating time constant, so run it longer for a firmer rating." \
             if fit.extrapolated else ""
-        self.finish(True, f"{how} Continuous current about {self.values['continuous_current_A']:.3g} A at "
-                          f"{self.p.temp_limit_c:g} °C.{warning}", self.result(ctx))
+        self.finish(True, f"{how} Estimated {self.sensor} continuous current {self.values['continuous_current_A']:.3g} A "
+                          f"at {self.p.temp_limit_c:g} °C.{warning}", self.result(ctx))
 
     def abort(self, ctx: ProcedureContext, reason: str) -> None:
         try:

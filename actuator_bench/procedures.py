@@ -82,21 +82,20 @@ def arm_for_torque(ctx: ProcedureContext, target_out: float, top_speed: float = 
     if current > ctx.limits.max_current * 1.0001:
         raise ProcedureError(
             f"{target:.3g} N·m needs {current:.1f} A, above your {ctx.limits.max_current:.1f} A "
-            "current limit. Lower the target or raise the limit in Setup."
+            "current limit. Lower the target."
         )
     vel_limit = ctx.limits.max_motor_speed
     gain = ctx.speed_limiter_gain
-    limiter = bool(gain and gain > 0)
-    if limiter:
+    if gain and gain > 0:
         vel_limit = max(vel_limit, abs(top_speed) + 1.3 * current / gain)
     ctx.arm(ControlMode.TORQUE, vel_limit=vel_limit,
-            max_current=min(ctx.limits.max_current, current * 1.2 + 0.5),
-            torque_mode_vel_limit=limiter)
+            max_current=min(ctx.limits.max_current, current * 1.2 + 0.5))
     return vel_limit
 
 
 class Procedure:
     name = "Procedure"
+    p: object | None = None
     keep_armed = False  # stay in closed loop when finished (calibration keeps holding the arm)
 
     def __init__(self) -> None:
@@ -104,6 +103,10 @@ class Procedure:
         self.t_start: float | None = None
 
     def begin(self, ctx: ProcedureContext, sample: Sample) -> None:
+        # Every procedure's parameters are numeric. Reject NaN and infinity before
+        # comparisons such as "past the movement/temperature limit" can fail open.
+        if self.p is not None and any(not math.isfinite(value) for value in vars(self.p).values()):
+            raise ProcedureError("Test settings must be finite numbers.")
         self.t_start = sample.t
         self.start(ctx, sample)
 
@@ -178,7 +181,7 @@ class StallTest(Procedure):
 
     def start(self, ctx: ProcedureContext, sample: Sample) -> None:
         p = self.p
-        if p.target_torque_out == 0 or not math.isfinite(p.target_torque_out):
+        if p.target_torque_out == 0:
             raise ProcedureError("Enter a target torque.")
         if p.ramp_time_s <= 0 or p.hold_time_s < 0 or p.ramp_down_time_s < 0:
             raise ProcedureError("Ramp time must be positive and hold/ramp-down times not negative.")
@@ -404,7 +407,8 @@ class CalibrationSweep(Procedure):
         p = self.p
         if p.arm_length_m <= 0 or p.mass_kg < 0:
             raise ProcedureError("Arm length must be positive and the mass not negative.")
-        if p.speed_deg_s <= 0 or p.cycles < 1 or p.amplitude_deg <= p.window_deg:
+        if (p.speed_deg_s <= 0 or p.cycles < 1 or p.settle_s < 0
+                or not 0 < p.window_deg < p.amplitude_deg):
             raise ProcedureError("Speed must be positive, at least one cycle, and the amplitude larger than the window.")
         self.x0 = ctx.model.output_angle_deg(sample.pos - p.horizontal_pos)
         if abs(self.x0) > 90:
@@ -413,8 +417,7 @@ class CalibrationSweep(Procedure):
         self.sweep_time = p.cycles * 4.0 * p.amplitude_deg / p.speed_deg_s
         sweep_motor_speed = ctx.model.motor_turns_from_output_deg(p.speed_deg_s)
         if 2.0 * sweep_motor_speed > ctx.limits.max_motor_speed:
-            raise ProcedureError("The sweep speed is too close to your speed limit. Use a slower sweep "
-                                 "or raise the speed limit in Setup.")
+            raise ProcedureError("The sweep speed is too close to your speed limit. Use a slower sweep.")
         ctx.arm(ControlMode.POSITION, vel_limit=ctx.limits.max_motor_speed, max_current=ctx.limits.max_current)
         self.status.phase = "moving to horizontal"
 

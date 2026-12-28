@@ -22,13 +22,14 @@ from dataclasses import dataclass
 
 from ..odrive_api import ODRIVE_USB_PIDS, ODRIVE_USB_VID
 from .base import Backend, BackendError, ConnectionLost, PropertyUnavailable
+from .serial_io import MAX_LINE_BYTES, read_line
 
 log = logging.getLogger(__name__)
 
 ERROR_REPLIES = ("invalid property", "not implemented", "invalid command format",
                  "unknown command", "invalid motor")
 _REPLY_WITH_CHECKSUM = re.compile(r"^(.*)\*(\d+)$")
-_LEADING_NUMBER = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+_LEGACY_INT = re.compile(r"[+-]?\d+d")
 _FUNCTION_COMMANDS = {
     "clear_errors": "sc",
     "save_configuration": "ss",
@@ -56,12 +57,16 @@ class PortInfo:
 
 def list_serial_ports() -> list[PortInfo]:
     """All serial ports: ODrives first, then USB-serial adapters (SimpleFOC boards), then the rest."""
-    from serial.tools import list_ports
-
     from ..controllers.commander import USB_SERIAL_VENDORS
 
+    try:
+        from serial.tools import list_ports
+
+        devices = list_ports.comports()
+    except (ImportError, OSError, ValueError) as exc:
+        raise BackendError(f"could not list serial ports ({exc})") from exc
     ports = []
-    for p in list_ports.comports():
+    for p in devices:
         text = " ".join(filter(None, [p.description, p.manufacturer, p.product])).lower()
         is_odrive = (p.vid == ODRIVE_USB_VID and p.pid in ODRIVE_USB_PIDS) or "odrive" in text
         adapter = USB_SERIAL_VENDORS.get(p.vid, "") if not is_odrive else ""
@@ -100,6 +105,10 @@ def parse_number(text: str) -> float | int | None:
         return 1
     if t == "false":
         return 0
+    if "_" in t:
+        return None
+    if _LEGACY_INT.fullmatch(t):  # e.g. "0d" printed by buggy 0.5.2/0.5.3 builds
+        t = t[:-1]
     try:
         return int(t)
     except ValueError:
@@ -108,10 +117,6 @@ def parse_number(text: str) -> float | int | None:
         return float(t)
     except ValueError:
         pass
-    match = _LEADING_NUMBER.match(t)  # e.g. "0d" printed by buggy 0.5.2/0.5.3 builds
-    if match:
-        number = match.group(0)
-        return float(number) if any(c in number for c in ".eE") else int(number)
     return None
 
 
@@ -140,7 +145,9 @@ class SerialBackend(Backend):
         self.timeout = timeout
         self._opener = opener
         self._ser = None
+        self._buffer = bytearray()
         self.use_checksums = True
+        self.fw_version: tuple[int, int, int] | None = None
         self._identity: dict[str, str] = {}
         self.device_messages: deque[str] = deque(maxlen=50)
 
@@ -168,7 +175,7 @@ class SerialBackend(Backend):
                 log.info("Connected to ODrive on %s (checksums %s)", device,
                          "on" if self.use_checksums else "off")
                 return
-            except BackendError as exc:
+            except (BackendError, OSError, ValueError) as exc:
                 problems.append(f"{device}: {exc}")
                 self._close_port()
         raise BackendError("; ".join(problems))
@@ -189,6 +196,7 @@ class SerialBackend(Backend):
                 self._ser = serial.Serial(device, 115200, timeout=min(self.timeout, 0.1), write_timeout=1.0, **extra)
             except (serial.SerialException, OSError, ValueError) as exc:
                 raise BackendError(f"can't open the port ({exc})") from exc
+        self._buffer.clear()
         self._ser.reset_input_buffer()
 
     def _close_port(self) -> None:
@@ -200,6 +208,7 @@ class SerialBackend(Backend):
             self._ser = None
 
     def _probe(self) -> None:
+        self.fw_version = None
         paths = ["fw_version_major", "fw_version_minor", "fw_version_revision"]
         for use_checksums in (True, False):
             self.use_checksums = use_checksums
@@ -207,8 +216,10 @@ class SerialBackend(Backend):
                 values = self._read_batch(paths)
             except BackendError:
                 continue
-            if all(v is not None for v in values):
+            if all(v is not None and 0 <= v <= 255 and v == int(v) for v in values):
                 self._identity = self._read_identity()
+                major, minor, revision = values
+                self.fw_version = int(major), int(minor), int(revision)
                 return
         raise BackendError("it didn't answer like an ODrive (firmware 0.5.x with the ASCII protocol on USB)")
 
@@ -258,6 +269,8 @@ class SerialBackend(Backend):
 
     # --- low level -------------------------------------------------------------------------
     def _read_batch(self, paths: list[str]) -> list[float | int | None]:
+        if not paths:
+            return []
         self._send([f"r {p}" for p in paths], self.use_checksums)
         deadline = time.monotonic() + self.timeout + 0.005 * len(paths)
         values: list[float | int | None] = []
@@ -275,7 +288,8 @@ class SerialBackend(Backend):
             return None
         value = parse_number(reply)
         if value is None:
-            log.warning("Unexpected reply %r to read of %s", reply, path)
+            self._resync()  # discard any remaining replies in this batch
+            raise BackendError(f"unexpected reply {reply!r} to read of {path}")
         return value
 
     def _send(self, commands: list[str], with_checksum: bool) -> None:
@@ -283,26 +297,15 @@ class SerialBackend(Backend):
             raise ConnectionLost("serial port is not open")
         payload = "".join(frame_command(c, with_checksum) for c in commands)
         try:
-            self._ser.write(payload.encode("ascii"))
+            if self._ser.write(payload.encode("ascii")) != len(payload):
+                raise ConnectionLost("incomplete serial write")
         except (OSError, ValueError) as exc:
             raise ConnectionLost(f"serial write failed ({exc})") from exc
-
-    def _read_line(self, deadline: float) -> str | None:
-        if self._ser is None:
-            raise ConnectionLost("serial port is not open")
-        while time.monotonic() < deadline:
-            try:
-                raw = self._ser.readline()
-            except (OSError, ValueError) as exc:
-                raise ConnectionLost(f"serial read failed ({exc})") from exc
-            if raw:
-                return raw.decode("ascii", errors="replace").strip()
-        return None
 
     def _next_reply(self, deadline: float) -> str | None:
         """Next reply to one of our commands; anything else is recorded and skipped."""
         while True:
-            line = self._read_line(deadline)
+            line = read_line(self._ser, self._buffer, deadline)
             if line is None:
                 return None
             if not line:
@@ -317,23 +320,34 @@ class SerialBackend(Backend):
     def _note_device_message(self, line: str) -> None:
         self.device_messages.append(line)
         if line.lower().startswith(ERROR_REPLIES):
-            log.warning("ODrive rejected a command: %s", line)
+            # Writes carry no checksum and have no positive acknowledgement. An
+            # unframed error can arrive while waiting for the next batch of reads.
+            self._resync()
+            raise BackendError(f"ODrive rejected a command: {line}")
         else:
             log.debug("ODrive message: %s", line)
 
     def _drain_unsolicited(self) -> None:
-        """Without checksums, wait briefly and discard any error reply to a write."""
+        """Without checksums, wait briefly for a possible error reply to a write."""
         time.sleep(0.003)
         try:
             waiting = self._ser.in_waiting
-            if waiting:
-                for line in self._ser.read(waiting).decode("ascii", errors="replace").splitlines():
+            if len(self._buffer) + waiting > MAX_LINE_BYTES:
+                self._resync()
+                raise BackendError("serial reply too long")
+            if waiting or self._buffer:
+                if waiting:
+                    self._buffer.extend(self._ser.read(waiting))
+                data = self._buffer.decode("ascii", errors="replace")
+                self._buffer.clear()
+                for line in data.splitlines():
                     if line.strip():
                         self._note_device_message(line.strip())
         except (OSError, ValueError) as exc:
             raise ConnectionLost(f"serial read failed ({exc})") from exc
 
     def _resync(self) -> None:
+        self._buffer.clear()
         try:
             time.sleep(0.02)
             self._ser.reset_input_buffer()

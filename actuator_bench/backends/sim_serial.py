@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import deque
 
 from ..odrive_api import ControlMode, InputMode
 from .base import PropertyUnavailable
@@ -25,47 +26,25 @@ def xor_checksum(text: str) -> int:
     return value
 
 
-class SimulatedSerialPort:
-    """Implements the subset of the pyserial ``Serial`` API used by SerialBackend."""
+class SimulatedPort:
+    """Buffered pyserial behavior shared by the two controller simulators."""
 
-    def __init__(self, sim: SimulatedODrive, port: str = "SIM-SERIAL", timeout: float = 0.05):
+    def __init__(self, sim: SimulatedODrive, port: str, timeout: float = 0.05):
         self.sim = sim
         self.port = port
         self.timeout = timeout
         self.is_open = True
         self._from_host = bytearray()
         self._to_host = bytearray()
-        self.received_lines: list[str] = []
-
-    # --- pyserial-like API -----------------------------------------------------------------
-    def write(self, data: bytes) -> int:
-        if not self.is_open:
-            raise OSError("port is closed")
-        self._from_host.extend(data)
-        while True:
-            match = _TERMINATORS.search(self._from_host)
-            if not match:
-                break
-            line = bytes(self._from_host[: match.start()]).decode("ascii", errors="replace")
-            del self._from_host[: match.end()]
-            if line.strip():
-                self.received_lines.append(line)
-                self._handle_line(line)
-        return len(data)
+        self.received_lines: deque[str] = deque(maxlen=2048)
 
     def readline(self) -> bytes:
-        if not self.is_open:
-            raise OSError("port is closed")
         idx = self._to_host.find(b"\n")
-        if idx < 0:  # behaves like a read timeout
-            data = bytes(self._to_host)
-            self._to_host.clear()
-            return data
-        line = bytes(self._to_host[: idx + 1])
-        del self._to_host[: idx + 1]
-        return line
+        return self.read(idx + 1 if idx >= 0 else self.in_waiting)
 
     def read(self, size: int = 1) -> bytes:
+        if not self.is_open:
+            raise OSError("port is closed")
         data = bytes(self._to_host[:size])
         del self._to_host[:size]
         return data
@@ -90,6 +69,28 @@ class SimulatedSerialPort:
     def inject_line(self, text: str) -> None:
         """Queue an unsolicited line (like firmware debug output)."""
         self._to_host.extend(text.encode("ascii") + b"\r\n")
+
+
+class SimulatedSerialPort(SimulatedPort):
+    """A virtual ODrive responding to ASCII commands."""
+
+    def __init__(self, sim: SimulatedODrive, port: str = "SIM-SERIAL", timeout: float = 0.05):
+        super().__init__(sim, port, timeout)
+
+    def write(self, data: bytes) -> int:
+        if not self.is_open:
+            raise OSError("port is closed")
+        self._from_host.extend(data)
+        while True:
+            match = _TERMINATORS.search(self._from_host)
+            if not match:
+                break
+            line = bytes(self._from_host[: match.start()]).decode("ascii", errors="replace")
+            del self._from_host[: match.end()]
+            if line.strip():
+                self.received_lines.append(line)
+                self._handle_line(line)
+        return len(data)
 
     # --- protocol --------------------------------------------------------------------------
     def _respond(self, use_checksum: bool, text: str) -> None:

@@ -16,7 +16,8 @@ void setup() {
 
 void loop() {
   float angle_rad = sensor.getSensorAngle();
-  uint16_t count = (uint16_t)(angle_rad * SENSOR_CPR / TWO_PI_F);
+  // Undo SimpleFOC's float conversion without truncating a reading just below an integer.
+  uint16_t count = lroundf(angle_rad * SENSOR_CPR / TWO_PI_F) % SENSOR_CPR;
   float angle_deg = angle_rad * 360.0f / TWO_PI_F;
 
   Serial.print(count);

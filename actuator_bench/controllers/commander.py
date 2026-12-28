@@ -26,6 +26,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 
 from ..backends.base import BackendError, ConnectionLost
+from ..backends.serial_io import read_line
 
 log = logging.getLogger(__name__)
 
@@ -162,7 +163,7 @@ class CommanderLink:
                 self.port = device
                 log.info("SimpleFOC board answers on %s at %d baud", device, self.baud)
                 return
-            except BackendError as exc:
+            except (BackendError, OSError, ValueError) as exc:
                 problems.append(f"{device}: {exc}")
                 self.close()
         raise CommanderError("; ".join(problems))
@@ -208,7 +209,7 @@ class CommanderLink:
             self._write("\n@3\n")
             line_deadline = min(deadline, time.monotonic() + 0.5)
             while True:
-                line = self._read_line(line_deadline)
+                line = read_line(self._ser, self._buffer, line_deadline)
                 if line is None:
                     break
                 if line.startswith("@") and "machine" in line:
@@ -250,13 +251,15 @@ class CommanderLink:
         self._write("?\n")
         found: dict[str, str] = {}
         deadline = time.monotonic() + self.timeout
+        latest = deadline + 0.1
         while True:
-            line = self._read_line(deadline)
+            line = read_line(self._ser, self._buffer, deadline)
             if line is None:
                 return found
             if line.startswith("?") and len(line) >= 3 and line[2] == ":":
                 found[line[1]] = line[3:].strip()
-                deadline = time.monotonic() + 0.1  # the list ends when nothing more comes
+                # Give the end of a late list time to arrive without waiting forever on repeats.
+                deadline = min(latest, time.monotonic() + 0.1)
             elif line:
                 self._note(line)
 
@@ -264,7 +267,7 @@ class CommanderLink:
         prefix = reply_prefix(command)
         target_value = len(prefix) == 1 and prefix.isalpha()
         while True:
-            line = self._read_line(deadline)
+            line = read_line(self._ser, self._buffer, deadline)
             if line is None:
                 return None
             if line.startswith(prefix):
@@ -288,32 +291,12 @@ class CommanderLink:
         if self._ser is None:
             raise ConnectionLost("serial port is not open")
         try:
-            self._ser.write(text.encode("ascii"))
+            if self._ser.write(text.encode("ascii")) != len(text):
+                raise OSError("incomplete serial write")
         except (OSError, ValueError) as exc:
             raise ConnectionLost(f"serial write failed ({exc})") from exc
         except Exception as exc:  # pyserial's SerialTimeoutException and friends
             raise ConnectionLost(f"serial write failed ({type(exc).__name__}: {exc})") from exc
-
-    def _read_line(self, deadline: float) -> str | None:
-        """The next complete line. A read that times out mid-line keeps what came so far."""
-        if self._ser is None:
-            raise ConnectionLost("serial port is not open")
-        while True:
-            end = self._buffer.find(b"\n")
-            if end >= 0:
-                line = bytes(self._buffer[:end])
-                del self._buffer[:end + 1]
-                return line.decode("ascii", errors="replace").strip()
-            if time.monotonic() >= deadline:
-                return None
-            try:
-                raw = self._ser.readline()
-            except (OSError, ValueError) as exc:
-                raise ConnectionLost(f"serial read failed ({exc})") from exc
-            except Exception as exc:
-                raise ConnectionLost(f"serial read failed ({type(exc).__name__}: {exc})") from exc
-            if raw:
-                self._buffer.extend(raw)
 
     def _resync(self, wait: float = 0.02) -> None:
         self._buffer.clear()

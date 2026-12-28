@@ -17,16 +17,8 @@ if [ ! -x .venv/bin/python ]; then
         echo "Python 3.10 or newer is needed (e.g. sudo apt install python3 python3-venv)."
         exit 1
     fi
-    # A failed attempt leaves a .venv without pip, which the next run would try to use.
-    "$PY" -m venv .venv || { rm -rf .venv; echo "Could not create the environment. Run: sudo apt install python3-venv, then start again."; exit 1; }
+    "$PY" -m venv .venv || { echo "Could not create the environment. Run: sudo apt install python3-venv, then start again."; exit 1; }
 fi
 
-if ! cmp -s requirements.txt .venv/installed-requirements.txt; then
-    echo "Installing the required packages (first run only) ..."
-    .venv/bin/python -m pip install --upgrade pip && .venv/bin/python -m pip install -r requirements.txt \
-        || { echo "Install failed: check the internet connection and run this again."; exit 1; }
-    .venv/bin/python -m pip install odrive || echo "Note: the optional official 'odrive' library was not installed."
-    cp requirements.txt .venv/installed-requirements.txt
-fi
-
+.venv/bin/python scripts/prepare_env.py || exit 1
 exec .venv/bin/python -m actuator_bench "$@"

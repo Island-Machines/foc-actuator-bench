@@ -5,22 +5,21 @@ from __future__ import annotations
 import math
 import time
 
-import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QScrollArea,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from ..device import SlowReading
 from ..control import MotorState, state_label
+from ..device import SlowReading
 from ..samples import SAMPLE_FIELDS, SampleBatch
 from ..settings import ActuatorProfile, AppSettings
 from ..torque import TORQUE_UNITS, LowPass, TorqueStats
@@ -29,7 +28,16 @@ from .control_panel import ControlPanel
 from .live_plot import LivePlots, RingBuffer
 from .model_page import ModelPage
 from .tests_panel import HoldTestPanel, StallTestPanel
-from .widgets import HeroReadout, StatTile, StatusPill, card, fixed, fmt, label, scrollable
+from .widgets import (
+    HeroReadout,
+    StatTile,
+    StatusPill,
+    card,
+    fixed,
+    fmt,
+    label,
+    scrollable,
+)
 
 BUFFER_SECONDS = 60
 MAX_RATE_HZ = 500
@@ -69,6 +77,10 @@ class MeasurePage(QWidget):
         plots_card, plots_layout = card(margins=(12, 10, 12, 8))
         plots_layout.addLayout(self._kpi_strip())
         self.plots = LivePlots()
+        self._plot_dirty = False
+        if settings.plot_window_s in self.plots.WINDOWS:
+            self.plots.window_combo.setCurrentIndex(self.plots.WINDOWS.index(settings.plot_window_s))
+        self.plots.window_combo.currentIndexChanged.connect(self._window_changed)
         plots_layout.addWidget(self.plots, 1)
         upper_layout.addWidget(plots_card, 1)
         splitter.addWidget(upper)
@@ -95,7 +107,7 @@ class MeasurePage(QWidget):
         root.addLayout(self._record_bar())
 
         self.plot_timer = QTimer(self)
-        self.plot_timer.timeout.connect(lambda: self.plots.update_from(self.buffer))
+        self.plot_timer.timeout.connect(self._update_plots)
         self.plot_timer.start(33)
         self.readout_timer = QTimer(self)
         self.readout_timer.timeout.connect(self._update_readouts)
@@ -186,6 +198,10 @@ class MeasurePage(QWidget):
         return TORQUE_UNITS[self.profile.unit]
 
     def set_profile(self, profile: ActuatorProfile) -> None:
+        if self.profile.torque_model() != profile.torque_model():
+            self.plots.clear()
+            self.buffer.clear()
+            self.reset_stats()
         self.profile = profile
         unit = profile.unit
         self.hero.unit.setText(unit)
@@ -204,6 +220,8 @@ class MeasurePage(QWidget):
             panel.set_profile(profile)
 
     def set_connection(self, connected: bool, info=None, is_simulator: bool = False, scenario: str = "") -> None:
+        self.slow = None
+        self.set_armed(False, None)
         if connected:
             self.buffer.clear()
             self.plots.clear()
@@ -226,6 +244,7 @@ class MeasurePage(QWidget):
         if not len(batch):
             return
         self.buffer.extend(batch.columns)
+        self._plot_dirty = True
         filtered = self.lowpass.apply(batch["t"], batch["torque_out"])
         self.filtered_torque = float(filtered[-1])
         self.stats.add(batch["t"], filtered)
@@ -235,14 +254,18 @@ class MeasurePage(QWidget):
 
     def set_slow(self, slow: SlowReading) -> None:
         self.slow = slow
+        self.control.set_motor_state(slow.state)
+        self.model.set_armed(self.armed or slow.state != MotorState.IDLE)
         if slow.errors:
             self.pill.set("critical", "Error")
         elif slow.state == MotorState.CLOSED_LOOP:
             self.pill.set("warning", "Motor ON")
         elif slow.state is not None and slow.state not in (MotorState.IDLE, MotorState.UNKNOWN):
             self.pill.set("info", state_label(slow.state))
-        else:
+        elif slow.state == MotorState.IDLE:
             self.pill.set("neutral", "Motor off (monitoring)")
+        else:
+            self.pill.set("warning", "Motor state unknown")
         self.clear_button.setVisible(bool(slow.errors))
         if slow.errors and time.monotonic() > self._banner_until:
             names = ", ".join(f"{e.name} ({e.explanation})" for e in slow.errors[:2])
@@ -250,9 +273,11 @@ class MeasurePage(QWidget):
 
     def set_armed(self, armed: bool, mode) -> None:
         self.armed = armed
+        if armed:
+            self.pill.set("warning", "Motor ON")
         self.control.set_armed(armed, mode)
         self.calibration.set_armed(armed, mode)
-        self.model.set_armed(armed)
+        self.model.set_armed(armed or self.slow is None or self.slow.state != MotorState.IDLE)
 
     def set_busy(self, busy: bool) -> None:
         self.control.set_busy(busy)
@@ -276,16 +301,17 @@ class MeasurePage(QWidget):
     def reset_stats(self) -> None:
         self.stats.reset()
 
-    def show_panel(self, panel: QWidget) -> None:
-        """Select the tab that contains ``panel`` (tabs wrap panels in scroll areas)."""
-        for i in range(self.tabs.count()):
-            page = self.tabs.widget(i)
-            if page is panel or (isinstance(page, QScrollArea) and page.widget() is panel):
-                self.tabs.setCurrentIndex(i)
-                return
+    def _window_changed(self) -> None:
+        self.settings.plot_window_s = self.plots.window_s
+        self._plot_dirty = True
+
+    def _update_plots(self) -> None:
+        if self._plot_dirty and self.isVisible() and not self.plots.paused:
+            self.plots.update_from(self.buffer)
+            self._plot_dirty = False
 
     def _update_readouts(self) -> None:
-        if not len(self.buffer):
+        if not self.isVisible() or not len(self.buffer):
             return
         f = self.factor
         latest = {name: float(self.buffer.last(name, 1)[0]) for name in
@@ -307,9 +333,6 @@ class MeasurePage(QWidget):
         if time.monotonic() > self._banner_until and not (slow and slow.errors):
             self.banner.setText("")
 
-    def latest_values(self) -> dict[str, np.ndarray]:
-        return {name: self.buffer.last(name) for name in SAMPLE_FIELDS}
-
     # --- recording -------------------------------------------------------------------------
     def _record_clicked(self, on: bool) -> None:
         self.record_button.setText("■  Stop recording" if on else "●  Record")
@@ -324,7 +347,11 @@ class MeasurePage(QWidget):
         from ..recorder import timestamp
 
         default = str(self.settings.data_path / f"{timestamp()}_chart.png")
-        self.settings.data_path.mkdir(parents=True, exist_ok=True)
+        try:
+            self.settings.data_path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Cannot save chart", f"Could not create the data folder: {exc}")
+            return
         path, _ = QFileDialog.getSaveFileName(self, "Save chart image", default, "PNG image (*.png)")
-        if path:
-            self.plots.save_image(path)
+        if path and not self.plots.save_image(path):
+            QMessageBox.warning(self, "Cannot save chart", f"Could not save {path}.")

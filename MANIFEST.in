@@ -1,0 +1,5 @@
+include requirements.txt start_linux.sh start_mac.command start_windows.bat
+include scripts/prepare_env.py
+recursive-include tests *.py
+recursive-include docs *.md *.png
+recursive-include firmware *.ino

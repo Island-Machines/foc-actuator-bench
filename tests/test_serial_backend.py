@@ -5,7 +5,13 @@ import math
 import pytest
 
 from actuator_bench.backends.base import BackendError, PropertyUnavailable
-from actuator_bench.backends.serial_backend import SerialBackend, format_value, frame_command, parse_number, xor_checksum
+from actuator_bench.backends.serial_backend import (
+    SerialBackend,
+    format_value,
+    frame_command,
+    parse_number,
+    xor_checksum,
+)
 from actuator_bench.backends.sim_serial import SimulatedSerialPort
 from actuator_bench.backends.simulator import ManualClock, SimActuator, SimulatedODrive
 
@@ -65,7 +71,7 @@ def test_connect_reads_identity(setup):
 
 
 def test_read_many_and_invalid_property(setup):
-    backend, sim, _, _ = setup
+    backend, _sim, _, _ = setup
     values = backend.read_many(["vbus_voltage", "axis0.current_state", "axis0.nonexistent", "axis0.encoder.is_ready"])
     assert values[0] == pytest.approx(24.0, abs=0.5)
     assert values[1] == 1
@@ -102,9 +108,35 @@ def test_stray_output_is_skipped(setup):
     assert "some debug output" in backend.device_messages
 
 
+def test_oversized_serial_line_fails_the_batch_and_discards_pending_replies(setup):
+    backend, _, port, _ = setup
+    port.inject_line("x" * 8192)
+    with pytest.raises(BackendError, match="too long"):
+        backend.read_many(["fw_version_major", "fw_version_minor"])
+    assert backend.read("fw_version_revision") == 6
+    assert not backend.device_messages
+
+
+def test_serial_batch_consumes_available_bytes_together(setup, monkeypatch):
+    backend, _, port, _ = setup
+    count = 0
+    read = port.read
+
+    def counted(size=1):
+        nonlocal count
+        count += 1
+        return read(size)
+
+    monkeypatch.setattr(port, "read", counted)
+    assert backend.read_many(["fw_version_major", "fw_version_minor", "fw_version_revision"]) == [0, 5, 6]
+    assert count == 1
+
+
 def test_failed_write_does_not_shift_later_replies(setup):
     backend, _, _, _ = setup
     backend.write("axis0.encoder.pos_estimate", 5.0)  # read-only: firmware replies "invalid property"
+    with pytest.raises(BackendError, match="invalid property"):
+        backend.read_many(["axis0.current_state", "vbus_voltage"])
     values = backend.read_many(["fw_version_minor", "fw_version_revision"])
     assert values == [5, 6]
     assert "invalid property" in backend.device_messages
@@ -138,3 +170,83 @@ def test_falls_back_without_checksums_for_old_firmware():
     backend.connect()
     assert not backend.use_checksums
     assert backend.read("fw_version_minor") == 5
+
+
+@pytest.mark.parametrize("bad", ["12oops", "3.1e-", "3_2", "0dmore"])
+def test_corrupt_telemetry_is_not_a_number(bad):
+    assert parse_number(bad) is None
+
+
+def test_partial_lines_are_joined_before_parsing(setup, monkeypatch):
+    backend, _, port, _ = setup
+    backend.use_checksums = False
+    fragments = iter([b"12.", b"34\r\n", b"5\r\n"])
+    monkeypatch.setattr(port, "read", lambda size=1: next(fragments))
+    assert backend.read_many(["a", "b"]) == [12.34, 5]
+
+
+def test_malformed_reply_is_transient_and_does_not_shift_next_read(setup, monkeypatch):
+    backend, _, port, _ = setup
+    with monkeypatch.context() as patch:
+        patch.setattr(port, "_cmd_read", lambda line, checksum: port._respond(checksum, "1bad"))
+        with pytest.raises(BackendError, match="fw_version_major"):
+            backend.read_many(["fw_version_major", "fw_version_minor"])
+    assert backend.read("fw_version_revision") == 6
+
+
+def test_failed_serial_setup_releases_port():
+    class Broken(SimulatedSerialPort):
+        def reset_input_buffer(self):
+            raise OSError("cable lost")
+
+    port = Broken(SimulatedODrive(clock=ManualClock()))
+    backend = SerialBackend("TEST", opener=lambda _d: port)
+    with pytest.raises(BackendError, match="cable lost"):
+        backend.connect()
+    assert not port.is_open
+
+
+def test_explicit_port_cannot_fall_back_to_a_different_odrive(monkeypatch):
+    from actuator_bench import acquisition
+
+    def fail(_self):
+        raise BackendError("selected port is unavailable")
+
+    monkeypatch.setattr(acquisition, "odrive_library_version", lambda: "0.6")
+    monkeypatch.setattr(acquisition.SerialBackend, "connect", fail)
+    monkeypatch.setattr(acquisition.NativeBackend, "connect", lambda self: pytest.fail("unscoped native search"))
+    with pytest.raises(BackendError, match="selected port"):
+        acquisition.open_backend(acquisition.ConnectRequest(mode="auto", port="TEST"))
+
+
+def test_rejected_live_setpoint_stops_motion(rig_factory, monkeypatch):
+    from actuator_bench.control import ControlMode, MotorState
+
+    def serial(sim):
+        return SerialBackend("FAKE", opener=lambda _d: SimulatedSerialPort(sim), timeout=.05)
+
+    rig = rig_factory(actuator=SimActuator(scenario="locked"), backend_factory=serial)
+    rig.worker.arm(ControlMode.TORQUE)
+    rig.worker.set_output_torque(1.0)
+    rig.run(.05)
+    assert rig.worker.armed
+    port = rig.backend._ser
+    write = port._cmd_write
+
+    def reject(line, checksum):
+        if line.startswith("w axis0.controller.input_torque "):
+            port._respond(checksum, "invalid property")
+        else:
+            write(line, checksum)
+
+    monkeypatch.setattr(port, "_cmd_write", reject)
+    rig.worker.set_output_torque(0)
+    rig.run(.05)
+    assert rig.sim.read("axis0.current_state") == MotorState.IDLE
+    assert not rig.worker.armed
+
+
+def test_simulated_serial_history_is_bounded(setup):
+    _, _, port, _ = setup
+    port.write(b"w axis0.controller.input_torque 0\n" * 10000)
+    assert 0 < len(port.received_lines) < 10000

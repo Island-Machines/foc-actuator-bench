@@ -20,9 +20,7 @@ ACCENT_DARK = "#256abf"
 CONTEXT_SERIES = "#898781"  # commanded / setpoint lines (emphasis form: context in gray)
 
 # Status palette: always paired with an icon + text label
-GOOD = "#0ca30c"
 WARNING = "#fab219"
-SERIOUS = "#ec835a"
 CRITICAL = "#d03b3b"
 SUCCESS_TEXT = "#006300"
 

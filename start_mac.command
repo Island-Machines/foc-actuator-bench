@@ -49,13 +49,5 @@ if [ ! -x .venv/bin/python ]; then
     "$PY" -m venv .venv || { echo "Could not create the environment."; exit 1; }
 fi
 
-if ! cmp -s requirements.txt .venv/installed-requirements.txt; then
-    echo "Installing the required packages (first run only, a few minutes) ..."
-    .venv/bin/python -m pip install --upgrade pip || { echo "Install failed: check the internet connection and run this again."; exit 1; }
-    .venv/bin/python -m pip install -r requirements.txt || { echo "Install failed: check the internet connection and run this again."; exit 1; }
-    .venv/bin/python -m pip install odrive \
-        || echo "Note: the optional official 'odrive' library was not installed. The USB serial connection still works."
-    cp requirements.txt .venv/installed-requirements.txt
-fi
-
+.venv/bin/python scripts/prepare_env.py || exit 1
 exec .venv/bin/python -m actuator_bench "$@"

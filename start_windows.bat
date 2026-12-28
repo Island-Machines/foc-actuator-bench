@@ -3,7 +3,7 @@ rem FOC Actuator Bench - start on Windows (double-click this file).
 rem The first run creates a private Python environment in ".venv" and installs what the app needs
 rem (needs internet, takes a few minutes). After that it starts right away.
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
 
 if exist ".venv\Scripts\python.exe" goto install
 
@@ -33,23 +33,14 @@ echo Creating the app environment in .venv ...
 if errorlevel 1 goto fail
 
 :install
-fc /b requirements.txt .venv\installed-requirements.txt >nul 2>nul
-if not errorlevel 1 goto run
-echo Installing the required packages - first run only, a few minutes ...
-".venv\Scripts\python.exe" -m pip install --upgrade pip
+".venv\Scripts\python.exe" scripts\prepare_env.py
 if errorlevel 1 goto fail
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
-if errorlevel 1 goto fail
-".venv\Scripts\python.exe" -m pip install odrive
-if errorlevel 1 echo Note: the optional official odrive library was not installed. The USB serial connection still works.
-copy /y requirements.txt .venv\installed-requirements.txt >nul
 
-:run
 ".venv\Scripts\python.exe" -m actuator_bench %*
 exit /b %errorlevel%
 
 :fail
 echo.
-echo Setup failed. Check the internet connection and run this file again.
+echo Setup failed. See the message above and run this file again.
 pause
 exit /b 1

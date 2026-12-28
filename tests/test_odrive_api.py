@@ -119,3 +119,213 @@ def test_odrive_051_mks_compat_direction_and_legacy_paths():
     dev.restore_config()
     assert backend.props["axis0.controller.config.enable_current_mode_vel_limit"] == 1
 
+
+@pytest.mark.parametrize("reading", [1.5, float("nan"), float("inf"), -1])
+def test_invalid_register_cannot_hide_a_fault_or_hang_decoding(reading):
+    from actuator_bench.backends.base import BackendError
+
+    with pytest.raises(BackendError):
+        decode_errors("axis", reading)
+
+
+@pytest.mark.parametrize("path", ["axis0.motor.is_calibrated", "axis0.encoder.is_ready"])
+@pytest.mark.parametrize("value", [False, -1, float("nan")])
+def test_changed_readiness_prevents_arming_before_writes(path, value):
+    from actuator_bench.control import ControlMode
+    from actuator_bench.controllers.odrive import ODriveAxis
+    from actuator_bench.device import ArmError
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    assert dev.readiness().can_arm
+    backend.props[path] = value
+    assert not dev.readiness().can_arm
+    with pytest.raises(ArmError):
+        dev.arm(ControlMode.TORQUE, vel_limit=2.0, current_lim=1.0)
+    assert not backend.writes
+
+
+def test_invalid_motor_constants_are_unavailable_instead_of_becoming_measurements():
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    for value in (-1.0, float("nan"), float("inf")):
+        backend.props.update({"axis0.motor.config." + key: value
+                              for key in ("pole_pairs", "phase_resistance", "phase_inductance")})
+        parameters = dev.motor_parameters()
+        assert parameters.phase_resistance is parameters.phase_inductance is parameters.pole_pairs is None
+        assert not parameters.resistance_measured
+    backend.props["axis0.motor.config.pole_pairs"] = 6.7
+    assert dev.motor_parameters().pole_pairs is None
+
+
+@pytest.mark.parametrize("path", [
+    "axis0.controller.config.vel_limit", "axis0.motor.config.torque_lim",
+    "axis0.controller.config.control_mode", "axis0.config.watchdog_timeout",
+    "axis0.config.enable_watchdog", "axis0.controller.input_torque",
+])
+def test_unconfirmed_settings_prevent_enable(path):
+    from actuator_bench.backends.base import BackendError
+    from actuator_bench.control import ControlMode
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    backend.props["axis0.controller.input_torque"] = 0.8
+    dev = ODriveAxis(backend)
+    dev.readiness()
+    dev.remember_config()
+    write = backend.write
+    backend.write = lambda key, value: None if key == path else write(key, value)
+    with pytest.raises(BackendError, match=path):
+        dev.arm(ControlMode.TORQUE, vel_limit=2, current_lim=2, watchdog_timeout=0.5)
+    assert ("axis0.requested_state", 8) not in backend.writes
+
+
+def test_abort_before_enable_does_not_request_closed_loop():
+    from actuator_bench.control import ControlMode
+    from actuator_bench.controllers.odrive import ODriveAxis
+    from actuator_bench.device import ArmError
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    dev.readiness()
+    with pytest.raises(ArmError, match="Stopped"):
+        dev.arm(ControlMode.TORQUE, vel_limit=2, current_lim=2, should_abort=lambda: True)
+    assert ("axis0.requested_state", 8) not in backend.writes
+
+
+def test_keep_existing_tighter_torque_limit():
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    backend.props["axis0.motor.config.torque_lim"] = 0.05
+    dev = ODriveAxis(backend)
+    dev.readiness()
+    dev.remember_config()
+    dev.set_limits(vel_limit=10, current_lim=5)
+    assert backend.props["axis0.motor.config.torque_lim"] == 0.05
+
+
+@pytest.mark.parametrize("timeout", [-1.0, float("inf"), float("nan")])
+def test_invalid_watchdog_timeout_is_never_written(timeout):
+    from actuator_bench.backends.base import BackendError
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    with pytest.raises(BackendError, match="watchdog"):
+        dev.enable_watchdog(timeout)
+    assert not backend.writes and not dev.watchdog_on
+
+
+def test_rejected_torque_constant_does_not_change_current_scaling():
+    from actuator_bench.backends.base import BackendError
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    old = dev.readiness().kt_device
+    backend.write = lambda key, value: None
+    with pytest.raises(BackendError, match="torque_constant"):
+        dev.apply_torque_constant(0.12)
+    assert dev.kt_device == old
+
+
+@pytest.mark.parametrize("kt", [None, 0, -0.05, float("nan")])
+def test_invalid_controller_constant_cannot_be_replaced_by_nominal_kt(kt):
+    from actuator_bench.backends.base import BackendError
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    backend.props["axis0.motor.config.torque_constant"] = kt
+    dev = ODriveAxis(backend)
+    assert not dev.readiness().can_arm
+    with pytest.raises(BackendError, match="torque_constant"):
+        dev.set_limits(vel_limit=2, current_lim=2)
+
+
+@pytest.mark.parametrize("key", ["iq", "pos", "vel"])
+def test_invalid_motor_feedback_is_rejected(key):
+    from actuator_bench.backends.base import BackendError
+    from actuator_bench.device import FastReading
+
+    values = {"iq": 1, "iq_set": 0, "pos": 0, "vel": 0}
+    values[key] = float("nan")
+    with pytest.raises(BackendError):
+        FastReading(**values)
+
+
+@pytest.mark.parametrize("key", ["enable_overspeed_error", "enable_vel_limit"])
+def test_explicitly_disabled_velocity_protection_blocks_arm(key):
+    from actuator_bench.control import ControlMode
+    from actuator_bench.controllers.odrive import ODriveAxis
+    from actuator_bench.device import ArmError
+
+    backend = _Legacy051Backend()
+    backend.props["axis0.controller.config." + key] = 0
+    dev = ODriveAxis(backend)
+    dev.readiness()
+    with pytest.raises(ArmError, match=key):
+        dev.arm(ControlMode.POSITION, vel_limit=2, current_lim=2)
+    assert ("axis0.requested_state", 8) not in backend.writes
+
+
+def test_direction_change_after_calibration_updates_measured_current():
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    dev.readiness()
+    assert dev.read_fast().iq > 0
+    backend.props["axis0.motor.config.direction"] = 1
+    dev.readiness()
+    assert dev.read_fast().iq < 0
+
+
+def test_incomplete_limit_readback_is_a_failure(monkeypatch):
+    from actuator_bench.backends.base import BackendError
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    dev.readiness()
+    read = backend.read_many
+    monkeypatch.setattr(backend, "read_many", lambda paths: read(paths)[:-1])
+    with pytest.raises(BackendError):
+        dev.set_limits(vel_limit=2, current_lim=2)
+
+
+def test_unknown_kt_after_lost_write_reply_prevents_stale_scaling(monkeypatch):
+    from actuator_bench.backends.base import BackendError
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    dev.readiness()
+
+    def drop(_paths):
+        raise BackendError("no readback")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "read_many", drop)
+        with pytest.raises(BackendError):
+            dev.apply_torque_constant(.002)
+    with pytest.raises(BackendError, match="torque_constant"):
+        dev.set_current(2)
+    dev.readiness()
+    dev.set_current(2)
+    assert backend.props["axis0.controller.input_torque"] == pytest.approx(.004)
+
+
+def test_external_kt_change_cannot_bypass_current_limit():
+    from actuator_bench.control import ControlMode
+    from actuator_bench.controllers.odrive import ODriveAxis
+
+    backend = _Legacy051Backend()
+    dev = ODriveAxis(backend)
+    dev.readiness()
+    dev.remember_config()
+    backend.props["axis0.motor.config.torque_constant"] = .02
+    dev.arm(ControlMode.TORQUE, vel_limit=10, current_lim=3)
+    assert backend.props["axis0.motor.config.torque_lim"] == pytest.approx(.06)

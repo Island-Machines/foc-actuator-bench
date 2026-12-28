@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-import os
-
 import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
-os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
-import pyqtgraph as pg  # noqa: E402
-from PySide6.QtCore import QPointF, Qt  # noqa: E402
-from PySide6.QtGui import QColor, QPainter, QPen  # noqa: E402
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QPushButton, QVBoxLayout, QWidget  # noqa: E402
-
-from . import theme  # noqa: E402
-from .widgets import label  # noqa: E402
+from . import theme
+from .widgets import label
 
 
 class RingBuffer:
@@ -180,25 +176,38 @@ class LivePlots(QWidget):
         return self.pause_button.isChecked()
 
     def clear(self) -> None:
+        self.pause_button.setChecked(False)
         for curve in (self.c_torque, self.c_torque_cmd, self.c_iq, self.c_iq_set, self.c_speed):
             curve.setData([], [])
         self._snapshot = None
+        self._clear_hover()
+
+    def _clear_hover(self) -> None:
+        for line in self.crosshairs:
+            line.hide()
+        self.readout.setText("Hover over the charts to read exact values.")
 
     def update_from(self, buffer: RingBuffer) -> None:
         if self.paused or not len(buffer):
             return
+        self._render(self._capture(buffer))
+
+    def _capture(self, buffer: RingBuffer) -> dict[str, np.ndarray]:
+        # Pyqtgraph keeps references. A paused chart must survive the ring buffer wrapping.
         t = buffer.last("t")
         start = int(np.searchsorted(t, t[-1] - self.window_s))
-        x = t[start:]
-        data = {
-            "t": x,
+        return {
+            "t": t[start:].copy(),
             "torque": buffer.last("torque_out")[start:] * self.factor,
             "torque_cmd": buffer.last("torque_cmd_out")[start:] * self.factor,
-            "iq": buffer.last("iq")[start:],
-            "iq_set": buffer.last("iq_set")[start:],
-            "speed": buffer.last("speed_out_rpm")[start:],
+            "iq": buffer.last("iq")[start:].copy(),
+            "iq_set": buffer.last("iq_set")[start:].copy(),
+            "speed": buffer.last("speed_out_rpm")[start:].copy(),
         }
+
+    def _render(self, data: dict[str, np.ndarray]) -> None:
         self._snapshot = data
+        x = data["t"]
         self.c_torque.setData(x, data["torque"], skipFiniteCheck=True)
         self.c_torque_cmd.setData(x, data["torque_cmd"], skipFiniteCheck=True)
         self.c_iq.setData(x, data["iq"], skipFiniteCheck=True)
@@ -208,7 +217,7 @@ class LivePlots(QWidget):
                                   (self.p_current, "current", (data["iq"], data["iq_set"])),
                                   (self.p_speed, "speed", (data["speed"],))):
             self._set_y_range(plot, self.min_span[key], series)
-        self.p_torque.setXRange(max(0.0, t[-1] - self.window_s), max(self.window_s, t[-1]), padding=0)
+        self.p_torque.setXRange(max(0.0, x[-1] - self.window_s), max(self.window_s, x[-1]), padding=0)
 
     @staticmethod
     def _set_y_range(plot: pg.PlotItem, min_span: float, series: tuple[np.ndarray, ...]) -> None:
@@ -227,8 +236,7 @@ class LivePlots(QWidget):
         plot = next((p for p in (self.p_torque, self.p_current, self.p_speed)
                      if p.sceneBoundingRect().contains(pos)), None)
         if plot is None or data is None or not len(data["t"]):
-            for line in self.crosshairs:
-                line.hide()
+            self._clear_hover()
             return
         x = plot.vb.mapSceneToView(pos).x()
         i = int(np.clip(np.searchsorted(data["t"], x), 0, len(data["t"]) - 1))
@@ -246,3 +254,14 @@ class LivePlots(QWidget):
 
     def save_image(self, path: str) -> bool:
         return self.view.grab().save(path)
+
+    def save_latest(self, buffer: RingBuffer, path: str) -> bool:
+        """Save the test's final data even if the operator has paused the live display."""
+        previous = self._snapshot
+        if len(buffer):
+            self._render(self._capture(buffer))
+        try:
+            return self.save_image(path)
+        finally:
+            if self.paused and previous is not None:
+                self._render(previous)

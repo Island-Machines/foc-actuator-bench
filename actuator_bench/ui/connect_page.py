@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
@@ -19,12 +20,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..acquisition import ConnectionStatus, ConnectRequest, connection_modes
+from ..backends.base import BackendError
 from ..backends.native_backend import odrive_library_version
 from ..backends.simulator import SCENARIOS, SimActuator
 from ..control import MotorState, state_label
 from ..controllers import CONTROLLER_NAMES
 from ..controllers.commander import BAUD_RATES
-from ..device import Capabilities, Readiness
+from ..device import Capabilities, Readiness, SlowReading
 from ..settings import ActuatorProfile, AppSettings
 from ..torque import KT_PER_KV, TORQUE_UNITS
 from . import theme
@@ -35,10 +37,9 @@ _ICONS = {"ok": ("✔", theme.SUCCESS_TEXT), "warn": ("▲", "#8a5d00"), "bad": 
 
 _INTRO = {
     "odrive": "Switch on the ODrive's DC power supply (USB alone does not power it), plug in the USB cable, then "
-              "press Connect. No driver is needed. Use the Simulator to try the app without hardware.",
-    "simplefoc": "Switch on the board's power supply, connect its USB port (or the USB-serial adapter wired to its "
-                 "TX, RX and GND), choose the port and the sketch's baud rate, then press Connect. Use the "
-                 "Simulator to try the app without hardware.",
+              "press Connect. Use the Simulator to try the app without hardware.",
+    "simplefoc": "Secure the actuator and free the output before power-up or Connect. Opening a port can reset the "
+                 "board and turn the motor during alignment. Choose the board's port and baud rate or use Simulator.",
 }
 
 
@@ -197,9 +198,9 @@ class ConnectPage(QWidget):
             grid.addWidget(value, row, 1)
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
-        self.check_rows = [CheckRow() for _ in range(12)]
-        for row in self.check_rows:
-            layout.addWidget(row)
+        self.check_rows: list[CheckRow] = []
+        self._check_layout = QVBoxLayout()
+        layout.addLayout(self._check_layout)
         buttons = QHBoxLayout()
         self.clear_button = QPushButton("Clear errors")
         self.clear_button.clicked.connect(self.clear_errors_requested.emit)
@@ -241,7 +242,7 @@ class ConnectPage(QWidget):
         self._update_mode_widgets()
 
     def refresh_ports(self) -> None:
-        current = self.port.currentData() or self.settings.serial_port
+        current = self.port.currentData() if self.port.count() else self.settings.serial_port
         self.port.clear()
         self.port.addItem(f"Auto-detect the {self.controller_name}", "")
         try:
@@ -249,9 +250,13 @@ class ConnectPage(QWidget):
 
             for port in list_serial_ports():
                 self.port.addItem(port.label, port.device)
-        except Exception as exc:  # pyserial problems shouldn't break the page
-            self.port.addItem(f"(could not list ports: {exc})", "")
+        except BackendError as exc:
+            self.port.addItem(f"({exc})", "")
         index = self.port.findData(current)
+        if current and index < 0:
+            # Never silently retarget a user's explicit choice to a different controller.
+            self.port.addItem(f"{current} (not detected)", current)
+            index = self.port.count() - 1
         self.port.setCurrentIndex(max(0, index))
 
     def _update_mode_widgets(self) -> None:
@@ -274,7 +279,7 @@ class ConnectPage(QWidget):
         else:
             library = odrive_library_version()
             hints = {
-                "auto": "Tries the USB serial port first, then the official ODrive library"
+                "auto": "A selected port stays on USB serial. Auto-detect can also try the official ODrive library"
                         + ("" if library else " (not installed, optional)") + ".",
                 "serial": "Talks to the ODrive's built-in USB serial port (ASCII protocol). Works with odrivetool "
                           "open at the same time.",
@@ -292,21 +297,33 @@ class ConnectPage(QWidget):
                                mass_kg=self.settings.sim_mass_kg)
         if self.profile.pole_pairs:
             actuator.pole_pairs = self.profile.pole_pairs
+        if self.profile.phase_resistance_ohm:
+            actuator.phase_resistance = self.profile.phase_resistance_ohm
+        if self.profile.phase_inductance_uh:
+            actuator.phase_inductance = self.profile.phase_inductance_uh * 1e-6
         return ConnectRequest(mode=mode, port=self.port.currentData() or None, axis=self.profile.axis,
                               controller=self.controller, baud=int(self.baud.currentData()),
                               motor_letter=self.profile.motor_letter or "M", sim_actuator=actuator)
 
     def _connect(self) -> None:
+        if (self.mode.currentData() != "simulator" and self.profile.use_calibration
+                and self.profile.has_calibration and self.profile.calibration_details.get("origin") == "simulator"):
+            QMessageBox.warning(self, "Simulator calibration",
+                                "This calibration came from the simulator. In Setup, uncheck “Use the calibration” "
+                                "or choose a different profile before connecting to hardware.")
+            return
         self.settings.connection_mode = self.mode.currentData()
         self.settings.serial_port = self.port.currentData() or ""
         self.settings.serial_baud = int(self.baud.currentData())
         self.settings.sim_scenario = self.scenario.currentData()
-        self.connect_requested.emit(self.connect_request())
+        request = self.connect_request()
+        self.set_status(ConnectionStatus("connecting", "Connecting…"))
+        self.connect_requested.emit(request)
 
     def _calibrate(self) -> None:
         if self.controller == "simplefoc":
-            text = ("The board re-runs its sensor alignment: the motor turns slowly one way and back.\n\n"
-                    "The output must be free to move (no arm against an object, no load). Continue?")
+            text = ("The board turns the motor to align its sensor. It cannot process STOP during alignment.\n\n"
+                    "Remove the load, free the output and keep a hardware power cutoff within reach. Continue?")
         else:
             text = ("The motor will beep and then turn slowly in both directions for a few seconds.\n\n"
                     "The output must be free to move (no arm against an object, no load). Continue?")
@@ -358,7 +375,9 @@ class ConnectPage(QWidget):
         self.connect_button.setEnabled(state != "connecting")
         self.connect_button.setText("Reconnect" if self.connected else "Connect")
         self.disconnect_button.setEnabled(self.connected)
-        self.mode.setEnabled(not self.connected and state != "connecting")
+        for field in (self.mode, self.baud, self.port, self.refresh_ports_button):
+            field.setEnabled(not self.connected and state != "connecting")
+        self.scenario.setEnabled(state != "connecting")
         self.proceed_button.setEnabled(self.connected)
         if not self.connected:
             self.readiness = None
@@ -372,6 +391,11 @@ class ConnectPage(QWidget):
     def set_readiness(self, readiness: Readiness) -> None:
         self.readiness = readiness
         self._render_checks()
+
+    def set_slow(self, slow: SlowReading) -> None:
+        r = self.readiness
+        if r and (slow.state != r.state or slow.errors != r.errors):
+            self.set_readiness(replace(r, state=slow.state, errors=slow.errors))
 
     def _render_checks(self) -> None:
         rows = self.check_rows
@@ -389,9 +413,11 @@ class ConnectPage(QWidget):
         caps: Capabilities = info.capabilities
         name = info.controller
         checks: list[tuple[str, str]] = []
+        if r.blocked and ("bad", r.blocked) not in r.checks:
+            checks.append(("bad", r.blocked))
         if info.family != p.controller:
-            checks.append(("bad", f"Setup says the motor is on a {CONTROLLER_NAMES.get(p.controller, p.controller)}, "
-                                  f"but this is a {name}. Go back to Setup and choose the right controller."))
+            checks.append(("bad", (f"Setup says the motor is on a {CONTROLLER_NAMES.get(p.controller, p.controller)}, "
+                                  f"but this is a {name}. Go back to Setup and choose the right controller.")))
         if info.family == "odrive":
             if info.firmware_supported:
                 checks.append(("ok", f"Firmware {info.firmware} is supported."))
@@ -400,8 +426,8 @@ class ConnectPage(QWidget):
         state_text = state_label(r.state)
         if r.motor_calibrated is None or r.encoder_ready is None:
             if info.family == "odrive":
-                checks.append(("warn", f"Couldn't read the calibration flags over this connection. State: {state_text}. "
-                                       "If switching the motor on fails, run the motor calibration."))
+                checks.append(("warn", (f"Couldn't read the calibration flags over this connection. State: {state_text}. "
+                                       "If switching the motor on fails, run the motor calibration.")))
             else:
                 checks.append(("info", f"State: {state_text}."))
         elif r.motor_calibrated and r.encoder_ready:
@@ -409,8 +435,8 @@ class ConnectPage(QWidget):
         elif info.family == "odrive":
             missing = [what for what, ok in (("motor not calibrated", r.motor_calibrated),
                                              ("encoder not ready", r.encoder_ready)) if not ok]
-            checks.append(("bad", f"{', '.join(missing).capitalize()}. Run the motor calibration (output free to move), "
-                                  "or set it up in odrivetool."))
+            checks.append(("bad", (f"{', '.join(missing).capitalize()}. Run the motor calibration (output free to move), "
+                                  "or set it up in odrivetool.")))
         checks.extend(r.checks)
         if r.errors:
             lines = "".join(f"<br>• <b>{e.name}</b>: {e.explanation}" for e in r.errors)
@@ -424,30 +450,35 @@ class ConnectPage(QWidget):
                 checks.append(("ok", f"{name} torque constant {r.kt_device:.4f} N·m/A matches your values."))
             else:
                 hint = " (that is the 0.04 factory default)" if abs(r.kt_device - 0.04) < 1e-6 else ""
-                checks.append(("warn", f"{name} torque constant is {r.kt_device:.4f} N·m/A{hint}, yours is "
+                checks.append(("warn", (f"{name} torque constant is {r.kt_device:.4f} N·m/A{hint}, yours is "
                                        f"{kt_mine:.4f}. The app uses yours for torque readings and corrects its commands, "
-                                       f"so this is fine; you can also write yours to the {name}."))
+                                       f"so this is fine; you can also write yours to the {name}.")))
         if r.current_lim:
             if p.max_current_a > r.current_lim + 1e-6:
-                checks.append(("warn", f"Your current limit ({p.max_current_a:g} A) is above the {name}'s own "
-                                       f"({r.current_lim:g} A); the {name} will cap the current."))
+                checks.append(("warn", (f"Your current limit ({p.max_current_a:g} A) exceeds the {name}'s "
+                                        f"limit ({r.current_lim:g} A). Check the limits before testing.")))
             else:
-                checks.append(("info", f"{name} current limit {r.current_lim:g} A; tests use at most {p.max_current_a:g} A."))
+                checks.append(("info", (f"{name} current limit {r.current_lim:g} A. "
+                                        f"Setup command limit {p.max_current_a:g} A.")))
         if r.speed_limiter_gain:
             model = p.torque_model()
             cap = model.output_torque(p.limits().max_motor_speed * r.speed_limiter_gain)
             unit = p.unit
             if cap < model.max_output_torque(p.max_current_a) * 0.95:
-                checks.append(("info", f"In manual torque mode the {name} limits standstill torque to about "
+                checks.append(("info", (f"In manual torque mode the {name} limits standstill torque to about "
                                        f"{fmt(cap * TORQUE_UNITS[unit])} {unit} (speed limit × vel_gain). "
-                                       "The Stall test raises this automatically."))
+                                       "The Stall test raises this automatically.")))
         if r.vbus and math.isfinite(r.vbus):
             kind = "ok" if r.vbus > 10 else "warn"
             checks.append((kind, f"Bus voltage {r.vbus:.1f} V."))
+        while len(rows) < len(checks):
+            rows.append(CheckRow())
+            self._check_layout.addWidget(rows[-1])
         for row, (kind, text) in zip(rows, checks):
             row.set(kind, text)
             row.show()
         self.clear_button.setVisible(caps.clear_errors)
         self.calibrate_button.setVisible(caps.motor_calibration)
         self.kt_button.setVisible(caps.write_torque_constant)
-        self.calibrate_button.setEnabled(r.state != MotorState.CLOSED_LOOP)
+        self.calibrate_button.setEnabled(r.state == MotorState.IDLE)
+        self.kt_button.setEnabled(r.state == MotorState.IDLE)

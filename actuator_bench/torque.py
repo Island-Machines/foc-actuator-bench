@@ -28,13 +28,13 @@ TORQUE_UNITS = {
 
 
 def kt_from_kv(kv_rpm_per_volt: float) -> float:
-    if kv_rpm_per_volt <= 0:
+    if not math.isfinite(kv_rpm_per_volt) or kv_rpm_per_volt <= 0:
         raise ValueError("KV must be positive")
     return KT_PER_KV / kv_rpm_per_volt
 
 
 def kv_from_kt(kt_nm_per_amp: float) -> float:
-    if kt_nm_per_amp <= 0:
+    if not math.isfinite(kt_nm_per_amp) or kt_nm_per_amp <= 0:
         raise ValueError("Kt must be positive")
     return KT_PER_KV / kt_nm_per_amp
 
@@ -57,12 +57,14 @@ class TorqueModel:
     calibrated_k_out: float | None = None   # output N*m per amp, from weight calibration
 
     def __post_init__(self) -> None:
-        if self.kt_motor <= 0:
+        if not math.isfinite(self.kt_motor) or self.kt_motor <= 0:
             raise ValueError("Kt must be positive")
-        if self.gear_ratio <= 0:
+        if not math.isfinite(self.gear_ratio) or self.gear_ratio <= 0:
             raise ValueError("Gear ratio must be positive")
         if not 0 < self.efficiency <= 1:
             raise ValueError("Efficiency must be in (0, 1]")
+        if not math.isfinite(self.k_out) or self.k_out <= 0:
+            raise ValueError("Output torque per amp must be finite and positive")
 
     @property
     def is_calibrated(self) -> bool:

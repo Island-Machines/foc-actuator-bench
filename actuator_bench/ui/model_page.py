@@ -30,7 +30,17 @@ from PySide6.QtWidgets import (
 )
 
 from ..backends.simulator import SCENARIOS
-from ..model_export import CALCULATED, MEASURED, MISSING, SETUP, TESTS, model_values, simulation_model
+from ..model_export import (
+    CALCULATED,
+    MEASURED,
+    MISSING,
+    SETUP,
+    TESTS,
+    model_values,
+    simulation_model,
+    simulator_tests,
+    thermal_warning,
+)
 from ..model_tests import (
     BacklashTest,
     BacklashTestParams,
@@ -53,16 +63,20 @@ from .widgets import NumberField, StatTile, form_grid, label, scrollable, sectio
 RPM_PER_RAD_S = 60.0 / (2.0 * math.pi)
 
 
+def _numeric(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def with_error(value, error) -> str:
     """``value ± error`` when the error is known."""
-    if error is None or not math.isfinite(error) or value is None:
+    if not _numeric(error) or not _numeric(value):
         return sig(value)
     return f"{sig(value)} ± {sig(error, 2)}"
 
 
 def sig(value, digits: int = 3) -> str:
     """``digits`` significant figures, or a dash."""
-    if value is None or not math.isfinite(value):
+    if not _numeric(value):
         return "—"
     if abs(value) >= 10 ** digits:
         return f"{value:.0f}"
@@ -119,8 +133,10 @@ class _ModelTestPanel(_TestPanel):
         return self.sim_hint
 
     def set_profile(self, profile: ActuatorProfile) -> None:
-        changed = self.profile is None or self.profile.name != profile.name
-        super().set_profile(profile)
+        changed = (self.profile is None or self.profile.name != profile.name
+                   or self.profile.limits() != profile.limits()
+                   or self.profile.temp_limit_c != profile.temp_limit_c)
+        self._set_profile(profile)
         if changed:
             self.defaults(profile)
         if self._chart_profile and self._chart_profile != profile.name:
@@ -132,16 +148,13 @@ class _ModelTestPanel(_TestPanel):
     def defaults(self, profile: ActuatorProfile) -> None:
         """Starting values that suit this actuator's limits."""
 
-    def output_speed_limit(self) -> float:
-        """The Setup speed limit, in output rad/s."""
-        return self.profile.max_speed_rpm / RPM_PER_RAD_S if self.profile else 1.0
-
     def _launch(self, procedure) -> None:
+        self.chart.show_empty("Waiting for results…")
         for tile in self.tiles:
             tile.set("—")
         self.running = True
         self._update_enabled()
-        self.worker.start_procedure(procedure)
+        self.start_requested.emit(procedure)
 
     def show_result(self, result: dict) -> None:
         self.show_values(result)
@@ -197,8 +210,9 @@ class FrictionPanel(_ModelTestPanel):
         friction.set(with_error(r.get("coulomb_Nm"), r.get("coulomb_error_Nm")))
         damping.set(with_error(r.get("viscous_Nms_per_rad"), r.get("viscous_error_Nms_per_rad")))
         fit.set(sig(r.get("r_squared"), 4))
-        levels = r.get("levels") or []
-        used.set(f"{len(levels)} of {len(levels) + len(r.get('skipped_speeds_rad_s') or [])}" if levels else "—")
+        levels, skipped = r.get("levels", []), r.get("skipped_speeds_rad_s", [])
+        used.set(f"{len(levels)} of {len(levels) + len(skipped)}"
+                 if isinstance(levels, list) and levels and isinstance(skipped, list) else "—")
 
     def show_result(self, result: dict) -> None:
         super().show_result(result)
@@ -219,7 +233,7 @@ class FrictionPanel(_ModelTestPanel):
         if "coulomb_Nm" in r:
             fit_x = np.linspace(0.0, max(speed) * 1.05, 50)
             fit_y = r["coulomb_Nm"] + r["viscous_Nms_per_rad"] * fit_x
-        self.chart.show(speed, friction, x_label="Output speed (rad/s)", y_label="Friction torque (N·m)",
+        self.chart.set_data(speed, friction, x_label="Output speed (rad/s)", y_label="Friction torque (N·m)",
                         x_unit="rad/s", y_unit="N·m", fit_x=fit_x, fit_y=fit_y, as_points=True, from_zero=True)
 
 
@@ -267,8 +281,8 @@ class InertiaPanel(_ModelTestPanel):
         inertia = r.get("inertia_kgm2")
         output.set(sig(inertia))
         gear = self.profile.gear_ratio if self.profile else 1.0
-        motor.set(sig(inertia / gear ** 2) if inertia is not None else "—")
-        spread.set(sig(100.0 * r["spread"], 2) if "spread" in r else "—")
+        motor.set(sig(inertia / gear ** 2) if _numeric(inertia) else "—")
+        spread.set(sig(100.0 * r["spread"], 2) if _numeric(r.get("spread")) else "—")
         spring.set(sig(r.get("spring_Nm_per_rad")))
 
     def show_result(self, result: dict) -> None:
@@ -286,7 +300,7 @@ class InertiaPanel(_ModelTestPanel):
         apparent = [s["apparent_inertia"] - attached for s in swings]
         fit_x = np.linspace(min(frequency) * 0.9, max(frequency) * 1.1, 50)
         fit_y = r["inertia_kgm2"] - r["spring_Nm_per_rad"] / (2 * math.pi * fit_x) ** 2
-        self.chart.show(frequency, apparent, x_label="Frequency (Hz)", y_label="Inertia (kg·m²)", x_unit="Hz",
+        self.chart.set_data(frequency, apparent, x_label="Frequency (Hz)", y_label="Inertia (kg·m²)", x_unit="Hz",
                         y_unit="kg·m²", fit_x=fit_x, fit_y=fit_y, as_points=True, from_zero=True)
 
 
@@ -302,8 +316,8 @@ class SpeedPanel(_ModelTestPanel):
         # The simulated motor: Kt 5 % above the profile's, on a 24 V supply (see backends/simulator.py).
         flux = self.profile.kt_motor * 1.05 / 1.5
         top = MAX_PHASE_VOLTAGE_PER_BUS_VOLT * 24.0 / flux / self.profile.gear_ratio * RPM_PER_RAD_S
-        return (f"Simulator: the virtual motor tops out near {top:.0f} rpm at the output on its 24 V supply, so "
-                f"Max output speed in Setup must be above that (about {1.5 * top:.0f} rpm).")
+        return (f"Simulator only. The virtual motor reaches about {top:.0f} rpm at the output on 24 V. "
+                f"An example speed limit for a simulator profile is {1.5 * top:.0f} rpm.")
 
     def __init__(self, worker, parent=None):
         super().__init__(worker, (
@@ -313,8 +327,8 @@ class SpeedPanel(_ModelTestPanel):
             "motor's resistance and inductance (from the controller, or from Setup), the app works out both "
             "speeds at your robot's battery voltage (set on the Overview tab)."), (
             "<b>Set up:</b> nothing on the output, which must spin freely for many turns in both directions. "
-            "Max output speed in Setup must be above the no-load speed, about 1.5 times what you expect: the test "
-            "can't go faster. If you can, use the same supply voltage as the robot."),
+            "The test needs a speed limit above the expected no-load speed. Skip it if that would exceed the "
+            "verified ratings of the motor, gearbox, controller or fixture."),
             "Output speed", "Commanded speed", parent)
         self.ramp = NumberField(2, 60, 6, decimals=0, step=1, suffix="s")
         self.both = QCheckBox("Both directions (recommended)")
@@ -344,11 +358,12 @@ class SpeedPanel(_ModelTestPanel):
         speed.set(sig(r.get("no_load_speed_rpm")))
         volts.set(sig(r.get("vbus_V")))
         current.set(sig(r.get("no_load_current_A")))
-        kt.set(sig((r.get("motor") or {}).get("kt_backemf_Nm_per_A"), 4))
+        motor = r.get("motor")
+        kt.set(sig(motor.get("kt_backemf_Nm_per_A"), 4) if isinstance(motor, dict) else "—")
 
     def show_chart(self, r: dict) -> None:
         s = r["series"]
-        self.chart.show(s["t"], s["speed_rpm"], x_label="Time (s)", y_label="Output speed (rpm)", x_unit="s",
+        self.chart.set_data(s["t"], s["speed_rpm"], x_label="Time (s)", y_label="Output speed (rpm)", x_unit="s",
                         y_unit="rpm", fit_x=s["t"], fit_y=s["command_rpm"])
 
 
@@ -388,7 +403,8 @@ class BacklashPanel(_ModelTestPanel):
         return self.profile.torque_model().max_output_torque(self.profile.max_current_a)
 
     def defaults(self, profile: ActuatorProfile) -> None:
-        self.torque.setValue(0.3 * profile.torque_model().max_output_torque(profile.max_current_a))
+        self.torque.setMaximum(self._limit())
+        self.torque.setValue(0.3 * self._limit())
 
     def set_profile(self, profile: ActuatorProfile) -> None:
         super().set_profile(profile)
@@ -417,7 +433,7 @@ class BacklashPanel(_ModelTestPanel):
             fit_y = np.concatenate([
                 center - half + np.degrees(backward / r["stiffness_backward_Nm_per_rad"]), [np.nan],
                 center + half + np.degrees(forward / r["stiffness_forward_Nm_per_rad"])])
-        self.chart.show(s["torque_Nm"], s["angle_deg"], x_label="Output torque (N·m)", y_label="Output angle (°)",
+        self.chart.set_data(s["torque_Nm"], s["angle_deg"], x_label="Output torque (N·m)", y_label="Output angle (°)",
                         x_unit="N·m", y_unit="°", fit_x=fit_x, fit_y=fit_y)
 
 
@@ -468,12 +484,13 @@ class ThermalPanel(_ModelTestPanel):
 
     def show_values(self, r: dict) -> None:
         current, torque, tau, settle = self.tiles
-        amps = r.get("continuous_current_A")
+        amps = r.get("continuous_current_A") if r.get("sensor") in ("motor", "driver") else None
         current.set(sig(amps))
         k_out = self.profile.torque_model().k_out if self.profile else math.nan
-        torque.set(sig(amps * k_out) if amps is not None else "—")
-        tau.set(sig(r["time_constant_s"] / 60.0) if "time_constant_s" in r else "—")
-        settle.set(sig(r["start_temp_C"] + r["rise_C"]) if "rise_C" in r else "—")
+        torque.set(sig(amps * k_out) if _numeric(amps) and r.get("sensor") == "motor" else "—")
+        tau.set(sig(r["time_constant_s"] / 60.0) if _numeric(r.get("time_constant_s")) else "—")
+        start, rise = r.get("start_temp_C"), r.get("rise_C")
+        settle.set(sig(start + rise) if _numeric(start) and _numeric(rise) else "—")
         current.title.setText("Continuous current" + (" (driver, no motor sensor)" if r.get("sensor") == "driver" else ""))
 
     def show_chart(self, r: dict) -> None:
@@ -484,7 +501,7 @@ class ThermalPanel(_ModelTestPanel):
             span = max(minutes[-1] * 1.3, 1.0)
             fit_x = np.linspace(minutes[0], span, 80)
             fit_y = r["start_temp_C"] + r["rise_C"] * (1 - np.exp(-(fit_x - minutes[0]) * 60.0 / r["time_constant_s"]))
-        self.chart.show(minutes, s["temperature_C"], x_label="Time (min)", y_label="Temperature (°C)", x_unit="min",
+        self.chart.set_data(minutes, s["temperature_C"], x_label="Time (min)", y_label="Temperature (°C)", x_unit="min",
                         y_unit="°C", fit_x=fit_x, fit_y=fit_y)
 
 
@@ -558,6 +575,7 @@ class GearRatioPanel(QWidget):
         self.connected = connected
         if not connected:
             self.start_pos = self.latest_pos = None
+            self.live.clear()
         self._update()
 
     def set_simulator(self, is_simulator: bool, scenario: str) -> None:
@@ -574,6 +592,10 @@ class GearRatioPanel(QWidget):
         self._update()
 
     def set_armed(self, armed: bool) -> None:
+        if armed:
+            self.start_pos = None
+        elif self.armed:
+            self.live.clear()
         self.armed = armed
         self._update()
 
@@ -583,11 +605,11 @@ class GearRatioPanel(QWidget):
             self.live.setText(f"Motor turns since Start: {motor_turns - self.start_pos:.3f}")
 
     def _update(self) -> None:
-        ready = self.connected and not self.busy
+        ready = self.connected and not self.busy and not self.armed
         self.start_button.setEnabled(ready)
         self.done_button.setEnabled(ready and self.start_pos is not None)
         self.hand_button.setVisible(self.is_simulator)
-        self.hand_button.setEnabled(ready and not self.armed)
+        self.hand_button.setEnabled(ready)
         if self.connected and self.armed:
             self.live.setText("Switch the motor off first: it would hold the output against your hand.")
 
@@ -619,7 +641,7 @@ class GearRatioPanel(QWidget):
 
     def _show(self, ratio: float | None) -> None:
         self.r_ratio.set(sig(ratio, 6))
-        if ratio and self.profile:
+        if _numeric(ratio) and ratio > 0 and self.profile:
             self.r_diff.set(f"{(ratio / self.profile.gear_ratio - 1.0) * 100.0:+.2f}")
         else:
             self.r_diff.set("—")
@@ -643,10 +665,9 @@ class OverviewPanel(QWidget):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
         root.addWidget(label(
-            "<b>Simulation model.</b> Everything a robot simulator needs to know about this actuator, from the "
-            "tests in the next tabs. Run each test once per actuator type, then export the model. Any simulator can "
-            "use the values in the exported <code>actuator_type</code> block (the names are MuJoCo's where MuJoCo "
-            "has them).", "secondary", wrap=True))
+            "<b>Simulation model.</b> Review the results for this actuator before exporting. "
+            "Check the source of each value, especially after changing profiles or switching between "
+            "a simulator and a physical controller.", "secondary", wrap=True))
 
         root.addWidget(section_title("Your robot"))
         grid = form_grid()
@@ -707,6 +728,7 @@ class OverviewPanel(QWidget):
 
     def _render(self) -> None:
         values = model_values(self.profile)
+        simulated = simulator_tests(self.profile)
         self.table.setRowCount(len(values))
         for i, v in enumerate(values):
             if v.known:
@@ -715,33 +737,48 @@ class OverviewPanel(QWidget):
                     result += f"  ({v.value * RPM_PER_RAD_S:.3g} rpm)"
             else:
                 result = "—"
-            where = SOURCE_TEXT[v.source] + (f": {v.note}" if v.note else "")
+            uses_simulator = (v.test in simulated
+                              or (v.key == "continuous_torque" and "calibration" in simulated)
+                              or (v.test == "speed" and "gear_ratio" in simulated))
+            source = SOURCE_TEXT[v.source]
+            if uses_simulator and v.source in (MEASURED, CALCULATED):
+                source = "▲ simulator" if v.source == MEASURED else "▲ calculated with simulator data"
+            where = source + (f": {v.note}" if v.note else "")
             for col, text in enumerate((f"{v.label}  ({v.key})", result, where, TESTS.get(v.test, v.test))):
-                self.table.setItem(i, col, QTableWidgetItem(text))
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                self.table.setItem(i, col, item)
         # Every row shows: the tab scrolls, not the table.
         rows = sum(self.table.rowHeight(i) for i in range(self.table.rowCount()))
         self.table.setFixedHeight(self.table.horizontalHeader().height() + rows + 2 * self.table.frameWidth())
         measured = sum(v.source in (MEASURED, CALCULATED) for v in values)
-        self.status.setText(f"{measured} of {len(values)} values come from measurements. "
-                            + ("Every value is measured." if measured == len(values)
-                               else "Run the tests marked ○ (and ▲ for the datasheet ones) to fill in the rest."))
+        self._notice = " Simulator data is included." if simulated else ""
+        if warning := thermal_warning(self.profile, values):
+            self._notice += " ▲ " + warning
+        self.status.setText(f"{measured} of {len(values)} values come from test results.{self._notice} "
+                            "Review the sources before using the exported model.")
 
     def _export(self) -> None:
         if self.profile is None:
             return
-        self.settings.data_path.mkdir(parents=True, exist_ok=True)
+        try:
+            self.settings.data_path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.status.setText(f"▲ Could not create the data folder: {exc}")
+            return
         name = "".join(c if c.isalnum() or c in "-_" else "-" for c in self.profile.name).strip("-") or "actuator"
         default = str(self.settings.data_path / f"{timestamp()}_{name}_simulation-model.json")
         path, _ = QFileDialog.getSaveFileName(self, "Export simulation model", default, "JSON (*.json)")
         if not path:
             return
         try:
+            data = json.dumps(simulation_model(self.profile), indent=2, ensure_ascii=False, allow_nan=False)
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(simulation_model(self.profile), f, indent=2, ensure_ascii=False, allow_nan=False)
-        except OSError as exc:
+                f.write(data)
+        except (OSError, ValueError) as exc:
             self.status.setText(f"▲ Could not save {path}: {exc}")
             return
-        self.status.setText(f"✔ Saved {path}. Send it to whoever sets up the robot's simulation, or load it there.")
+        self.status.setText(f"✔ Saved {path}.{self._notice}")
 
     def _copy(self) -> None:
         if self.profile is None:
@@ -749,9 +786,8 @@ class OverviewPanel(QWidget):
         block = simulation_model(self.profile)["actuator_type"]
         QGuiApplication.clipboard().setText(json.dumps(block, indent=2, ensure_ascii=False))
         count = len(block["measured"])
-        self.status.setText(f"✔ Copied {count} measured values. Paste them into your robot's "
-                            "simulation model." if count else
-                            "▲ Copied, but nothing is measured yet: run the tests first.")
+        message = f"✔ Copied {count} values." if count else "▲ Copied an empty model. Run the tests first."
+        self.status.setText(message + self._notice)
 
 
 # --- The tab -----------------------------------------------------------------------------------

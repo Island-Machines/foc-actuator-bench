@@ -13,6 +13,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from . import APP_NAME, __version__
+from .backends.base import BackendError
 from .settings import AppSettings, config_dir
 
 
@@ -27,7 +28,7 @@ class MemoryLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             self.lines.append(self.format(record))
-        except Exception:
+        except Exception:  # noqa: BLE001 - delegate all formatting failures to logging's error policy
             self.handleError(record)
 
 
@@ -48,17 +49,21 @@ def setup_logging(debug: bool = False) -> Path:
     root = logging.getLogger()
     root.setLevel(logging.DEBUG if debug else logging.INFO)
     for handler in list(root.handlers):
-        root.removeHandler(handler)
+        if handler.name in ("actuator_bench.file", "actuator_bench.console"):
+            root.removeHandler(handler)
+            handler.close()
     formatter = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     path = log_dir() / "actuator_bench.log"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.handlers.RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        file_handler.name = "actuator_bench.file"
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
     except OSError:
         pass
     console = logging.StreamHandler()
+    console.name = "actuator_bench.console"
     console.setFormatter(formatter)
     console.setLevel(logging.INFO)
     root.addHandler(console)
@@ -93,8 +98,8 @@ def serial_ports_text() -> list[str]:
         from .backends.serial_backend import list_serial_ports
 
         return [port.label for port in list_serial_ports()] or ["(none)"]
-    except Exception as exc:  # pyserial missing or OS error
-        return [f"(could not list ports: {exc})"]
+    except BackendError as exc:
+        return [f"({exc})"]
 
 
 def build_report(snapshot: dict | None, settings: AppSettings | None, extra: dict | None = None) -> str:

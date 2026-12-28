@@ -26,7 +26,16 @@ from .control import ControlMode, MotorState
 from .controllers.commander import DEFAULT_BAUD, CommanderLink
 from .controllers.odrive import ODriveAxis
 from .controllers.simplefoc import SimpleFOCMotor
-from .device import ArmError, DeviceInfo, MotorController, MotorParameters, Readiness, SlowReading, overspeed_trip
+from .device import (
+    ArmError,
+    DeviceInfo,
+    MotorController,
+    MotorParameters,
+    Readiness,
+    SlowReading,
+    overspeed_trip,
+)
+from .odrive_api import CALIBRATION_STATES
 from .procedures import Procedure, ProcedureError, ProcedureStatus
 from .samples import Limits, Sample, SampleBatch
 from .torque import TorqueModel
@@ -77,6 +86,7 @@ class ConnectionStatus:
     message: str = ""
     info: DeviceInfo | None = None
     readiness: Readiness | None = None
+    stop_failed: bool = False
 
 
 class WorkerListener:
@@ -126,8 +136,9 @@ def open_controller(request: ConnectRequest) -> tuple[MotorController, Simulated
             link, sim = CommanderLink(request.port or None, request.baud), None
         else:
             raise BackendError(f"Unknown connection mode {request.mode!r} for a SimpleFOC board")
+        motor = SimpleFOCMotor(link, request.motor_letter)
         link.connect()
-        return SimpleFOCMotor(link, request.motor_letter), sim
+        return motor, sim
     if request.controller != "odrive":
         raise BackendError(f"Unknown controller {request.controller!r}")
     backend, sim = open_backend(request)
@@ -141,16 +152,17 @@ def open_backend(request: ConnectRequest) -> tuple[Backend, SimulatedODrive | No
         return request.backend, getattr(request.backend, "sim", None)
     mode = request.mode
     if mode == "simulator":
-        sim = SimulatedODrive(request.sim_actuator or SimActuator())
+        sim = SimulatedODrive(request.sim_actuator, attached_axis=request.axis)
         backend = SimulatorBackend(sim)
         backend.connect()
         return backend, sim
     if mode == "simulator-serial":
-        sim = SimulatedODrive(request.sim_actuator or SimActuator())
+        sim = SimulatedODrive(request.sim_actuator, attached_axis=request.axis)
         backend = SerialBackend("SIM-SERIAL", opener=lambda _port: SimulatedSerialPort(sim))
         backend.connect()
         return backend, sim
-    if mode == "serial":
+    # A native find_any() fallback could select a different motor than the chosen port.
+    if mode == "serial" or (mode == "auto" and request.port):
         backend = SerialBackend(request.port or None)
         backend.connect()
         return backend, None
@@ -159,31 +171,38 @@ def open_backend(request: ConnectRequest) -> tuple[Backend, SimulatedODrive | No
         backend.connect()
         return backend, None
     if mode == "auto":
-        return _open_auto(request), None
+        return _open_auto(), None
     raise BackendError(f"Unknown connection mode {mode!r}")
 
 
-def _open_auto(request: ConnectRequest) -> Backend:
+def _open_auto() -> Backend:
     """USB serial first (fast, no driver); the official library as fallback."""
     problems = []
     has_library = odrive_library_version() is not None
+    serial_backend = SerialBackend()
     try:
-        serial_backend = SerialBackend(request.port or None)
         serial_backend.connect()
     except BackendError as exc:
+        serial_backend.close()
         problems.append(f"USB serial: {exc}")
     else:
-        fw = serial_backend.read_many(["fw_version_major", "fw_version_minor", "fw_version_revision"])
-        buggy = fw[:2] == [0, 5] and fw[2] in (2, 3)
-        if not (buggy and has_library):
+        buggy = serial_backend.fw_version in ((0, 5, 2), (0, 5, 3))
+        serial = serial_backend.identity().get("serial")
+        if not (buggy and has_library and serial):
             return serial_backend
-        try:  # 0.5.2/0.5.3 reject some ASCII writes: prefer the official library there
-            native = NativeBackend(timeout=5.0)
+        # 0.5.2/0.5.3 reject some ASCII writes. Only change transports if the
+        # library confirms the same controller we just identified over serial.
+        native = NativeBackend(timeout=5.0, serial_number=serial)
+        try:
             native.connect()
-            serial_backend.close()
-            return native
-        except BackendError:
+            if native.identity().get("serial", "").upper() != serial.upper():
+                raise BackendError("controller serial number did not match")
+        except BackendError as exc:
+            native.close()
+            log.warning("Keeping the serial connection to %s: %s", serial, exc)
             return serial_backend
+        serial_backend.close()
+        return native
     if has_library:
         try:
             native = NativeBackend(timeout=5.0)
@@ -196,11 +215,23 @@ def _open_auto(request: ConnectRequest) -> Backend:
     raise BackendError("Couldn't find an ODrive. " + " | ".join(problems))
 
 
+def _finite(value: float) -> float:
+    # Python's min/max can turn NaN into the positive limit.
+    if not math.isfinite(value):
+        raise BackendError("invalid motor command")
+    return value
+
+
+def _clamp(value: float, limit: float) -> float:
+    return max(-limit, min(limit, _finite(value)))
+
+
 class _ProcedureContext:
     """What a procedure may do (see procedures.ProcedureContext)."""
 
     def __init__(self, worker: AcquisitionWorker):
         self._w = worker
+        self._token = worker._motion_token
 
     @property
     def model(self) -> TorqueModel:
@@ -234,20 +265,23 @@ class _ProcedureContext:
 
     def arm(self, mode: ControlMode, *, vel_limit: float | None = None, max_current: float | None = None,
             torque_mode_vel_limit: bool = True) -> None:
-        self._w._arm(mode, vel_limit, max_current, torque_mode_vel_limit)
+        self._w._arm(mode, vel_limit, max_current, torque_mode_vel_limit, token=self._token)
 
     def set_torque_out(self, torque_out: float) -> None:
         if self._w.armed and self._w._dev:
-            self._w._dev.set_current(self._w.model.current_for_output_torque(torque_out))
+            current = self._w.model.current_for_output_torque(torque_out)
+            self._w._dev.set_current(_clamp(current, self._w.limits.max_current))
 
     def set_position_turns(self, turns: float, vel_ff: float = 0.0) -> None:
         if self._w.armed and self._w._dev:
-            self._w._dev.set_position(turns, vel_ff)
+            self._w._dev.set_position(_finite(turns), _clamp(vel_ff, self._w.limits.max_motor_speed))
+            # A calibration sweep hands this position back to manual control.
+            self._w._position_target = self._w._cmd_position = turns
 
     def set_velocity_turns(self, turns_per_s: float) -> None:
         if self._w.armed and self._w._dev:
             limit = self._w.limits.max_motor_speed
-            self._w._dev.set_velocity(max(-limit, min(limit, turns_per_s)))
+            self._w._dev.set_velocity(_clamp(turns_per_s, limit))
 
     def motor_parameters(self) -> MotorParameters:
         return self._w._require_device().motor_parameters()
@@ -288,6 +322,8 @@ class AcquisitionWorker:
         self._commands: queue.Queue[Callable[[], None]] = queue.Queue()
         self._estop = threading.Event()
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._motion_token = object()
         self._thread: threading.Thread | None = None
         self._ctx = _ProcedureContext(self)
 
@@ -328,17 +364,18 @@ class AcquisitionWorker:
         self._thread = threading.Thread(target=self._run, name="controller-worker", daemon=True)
         self._thread.start()
 
-    def shutdown(self, timeout: float = 3.0) -> None:
-        """Disconnect cleanly (motor idle, settings restored) and stop the thread."""
+    def shutdown(self, timeout: float = 3.0) -> bool:
+        """Request a clean disconnect. Return whether the worker finished before timeout."""
+        self._stop.set()
+        self._wake.set()
         if self._thread is None:
             self._do_disconnect("Closed")
-            return
-        self._commands.put(self._shutdown_now)
+            return True
         self._thread.join(timeout)
-
-    def _shutdown_now(self) -> None:
-        self._do_disconnect("Closed")
-        self._stop.set()
+        if self._thread.is_alive():
+            log.error("Controller worker still busy. Motor stop has not been confirmed.")
+            return False
+        return True
 
     @property
     def connected(self) -> bool:
@@ -347,16 +384,37 @@ class AcquisitionWorker:
     # --- thread-safe API (queued) ----------------------------------------------------------
     def _queue(self, func: Callable, *args, **kwargs) -> None:
         self._commands.put(lambda: func(*args, **kwargs))
+        if not self.connected:
+            self._wake.set()
+
+    def _queue_motion(self, func: Callable, *args) -> None:
+        """STOP invalidates queued motion without discarding settings or a disconnect."""
+        token = self._motion_token
+
+        def run() -> None:
+            if token is self._motion_token and not self._abort_requested():
+                func(*args)
+            elif args and isinstance(args[0], Procedure):
+                args[0].finish(False, "Cancelled by STOP.", None)
+                self._emit("on_procedure", replace(args[0].status))
+
+        self._queue(run)
+
+    def _abort_requested(self) -> bool:
+        return self._estop.is_set() or self._stop.is_set()
 
     def connect(self, request: ConnectRequest) -> None:
         self._queue(self._do_connect, request)
 
     def disconnect(self) -> None:
+        self._motion_token = object()
         self._queue(self._do_disconnect, "Disconnected")
+        self._wake.set()
 
     def estop(self) -> None:
         """Emergency stop: handled before anything else on the next cycle."""
         self._estop.set()
+        self._wake.set()
 
     def set_model(self, model: TorqueModel) -> None:
         self._queue(self._do_set_model, model)
@@ -371,25 +429,27 @@ class AcquisitionWorker:
         self._queue(setattr, self, "_watchdog_timeout", timeout_s)
 
     def arm(self, mode: ControlMode) -> None:
-        self._queue(self._do_arm, mode)
+        self._queue_motion(self._do_arm, mode)
 
     def disarm(self) -> None:
+        self._motion_token = object()
         self._queue(self._do_disarm)
+        self._wake.set()
 
     def change_mode(self, mode: ControlMode) -> None:
-        self._queue(self._do_change_mode, mode)
+        self._queue_motion(self._do_change_mode, mode)
 
     def set_output_torque(self, torque_out: float) -> None:
-        self._queue(self._do_set_torque, torque_out)
+        self._queue_motion(self._do_set_torque, torque_out)
 
     def set_output_speed(self, rpm: float) -> None:
-        self._queue(self._do_set_speed, rpm)
+        self._queue_motion(self._do_set_speed, rpm)
 
     def set_output_angle(self, angle_deg: float) -> None:
-        self._queue(self._do_set_angle, angle_deg)
+        self._queue_motion(self._do_set_angle, angle_deg)
 
     def jog(self, delta_deg: float) -> None:
-        self._queue(self._do_jog, delta_deg)
+        self._queue_motion(self._do_jog, delta_deg)
 
     def zero_angle(self) -> None:
         self._queue(self._do_zero_angle)
@@ -398,7 +458,7 @@ class AcquisitionWorker:
         self._queue(self._do_clear_errors)
 
     def start_motor_calibration(self) -> None:
-        self._queue(self._do_calibrate)
+        self._queue_motion(self._do_calibrate)
 
     def apply_torque_constant(self, kt: float) -> None:
         self._queue(self._do_apply_kt, kt)
@@ -407,10 +467,12 @@ class AcquisitionWorker:
         self._queue(self._do_refresh_readiness)
 
     def start_procedure(self, procedure: Procedure) -> None:
-        self._queue(self._do_start_procedure, procedure)
+        self._queue_motion(self._do_start_procedure, procedure)
 
     def stop_procedure(self) -> None:
+        self._motion_token = object()
         self._queue(self._do_stop_procedure)
+        self._wake.set()
 
     def configure_simulator(self, **changes) -> None:
         self._queue(self._do_configure_sim, changes)
@@ -426,63 +488,62 @@ class AcquisitionWorker:
     def _run(self) -> None:
         next_tick = time.monotonic()
         while not self._stop.is_set():
+            self._wake.clear()
             try:
                 self.step()
             except Exception:  # never let the worker die silently
                 log.exception("Unexpected error in the measurement loop")
-                self._emit("on_message", "error", "Internal error in the measurement loop (see log). Motor switched off.")
-                self._safe_estop()
+                self._emit("on_message", "error", "Internal error in the measurement loop (see log). Requesting STOP.")
+                self._do_estop()
+            if self._stop.is_set():
+                break
             if self._dev is None:
-                self._wait_for_command(0.1)
+                self._wake.wait(0.1)
                 next_tick = time.monotonic()
                 continue
             next_tick += self._period
             delay = next_tick - time.monotonic()
             if delay > 0:
-                time.sleep(delay)
+                self._wake.wait(delay)
             else:
                 next_tick = time.monotonic()
-
-    def _wait_for_command(self, timeout: float) -> None:
-        try:
-            command = self._commands.get(timeout=timeout)
-        except queue.Empty:
-            return
-        self._execute(command)
+        self._do_disconnect("Closed")
 
     def _run_commands(self) -> None:
-        while True:
+        while not self._abort_requested():
             try:
                 command = self._commands.get_nowait()
             except queue.Empty:
                 return
             self._execute(command)
-            if self._estop.is_set():
-                return
 
     def _execute(self, command: Callable[[], None]) -> None:
         try:
             command()
         except ConnectionLost as exc:
             self._lost(str(exc))
-        except BackendError as exc:
+        except (BackendError, ArmError) as exc:
+            if self.armed or self._state in CALIBRATION_STATES or (self._dev and self._dev.watchdog_on):
+                self._do_estop()
             log.warning("Command failed: %s", exc)
             self._emit("on_message", "error", f"Command failed: {exc}")
 
     def step(self) -> None:
         """One cycle: emergency stop, queued commands, one sample, procedure update."""
-        if self._estop.is_set():
-            self._estop.clear()
-            self._do_estop()
+        self._handle_stop()
         self._run_commands()
-        if self._dev is None:
+        if self._handle_stop() or self._dev is None:
             return
         now = self._clock()
         try:
             fast = self._dev.read_fast()
+            if self._handle_stop():
+                return
             if now - self._last_slow >= self._slow_interval:
                 self._read_slow(now)
-            if self._dev is not None and self._dev.watchdog_on and now - self._last_feed >= WATCHDOG_FEED_INTERVAL_S:
+            if self._handle_stop():
+                return
+            if self.armed and self._dev.watchdog_on and now - self._last_feed >= WATCHDOG_FEED_INTERVAL_S:
                 self._dev.feed_watchdog()
                 self._last_feed = now
         except ConnectionLost as exc:
@@ -490,7 +551,9 @@ class AcquisitionWorker:
             return
         except BackendError as exc:
             self._failures += 1
-            if self._failures >= MAX_CONSECUTIVE_FAILURES:
+            if self.armed or self._state in CALIBRATION_STATES:
+                self._do_estop(f"Lost motor feedback: {exc}")
+            elif self._failures >= MAX_CONSECUTIVE_FAILURES:
                 self._lost(f"no valid replies ({exc})")
             elif self._failures == 3:
                 self._emit("on_message", "warning", f"Communication hiccup: {exc}")
@@ -506,17 +569,15 @@ class AcquisitionWorker:
             self._flush(now)
             return
         if self._proc is not None:
-            self._update_procedure(sample)
+            self._execute(lambda: self._update_procedure(sample))
         elif self.armed and self._dev is not None:
-            self._update_manual_profile(now)
+            self._execute(lambda: self._update_manual_profile(now))
         if now - self._last_emit >= self._emit_interval:
             self._flush(now)
 
     def _check_overspeed(self, vel: float) -> bool:
-        """For controllers that don't cap the speed themselves: switch the motor off when it turns
-        well past the speed limit (an arm that slipped off its stop, a free output in torque mode)."""
-        dev = self._dev
-        if not self.armed or dev is None or dev.capabilities.torque_mode_speed_limit:
+        """Check Setup independently, even when a torque test needs a higher controller limit."""
+        if not self.armed or self._dev is None:
             self._overspeed_count = 0
             return False
         if abs(vel) <= overspeed_trip(self._armed_vel_limit):
@@ -526,37 +587,25 @@ class AcquisitionWorker:
         if self._overspeed_count < OVERSPEED_SAMPLES:
             return False
         self._overspeed_count = 0
-        self._safe_estop()
-        text = (f"Overspeed: the motor turned at {abs(vel):.3g} turns/s, past the {self._armed_vel_limit:.3g} turns/s "
-                "speed limit, so the app switched it off.")
-        if self._proc is not None:
-            self._proc.finish(False, text, None)
-            self._emit("on_procedure", replace(self._proc.status))
-            self._proc = None
-        self.armed, self.armed_mode = False, None
-        self._state = int(MotorState.IDLE)
-        self._emit("on_armed", False, None)
-        self._emit("on_message", "error", text)
+        self._do_estop(f"Overspeed: the motor turned at {abs(vel):.3g} turns/s, past the "
+                       f"{self._armed_vel_limit:.3g} turns/s speed limit.")
         return True
 
     # --- samples ---------------------------------------------------------------------------
     def _read_slow(self, now: float) -> None:
+        was_calibrating = self._state in CALIBRATION_STATES
         slow = self._dev.read_slow()
         slow.sample_rate_hz = self.sample_rate
         self.latest_slow = slow
         self._last_slow = now
         if slow.state is not None:
             self._state = slow.state
-        if self.armed and slow.state is not None and slow.state != MotorState.CLOSED_LOOP:
-            self.armed, self.armed_mode = False, None
-            try:
-                self._dev.disable_watchdog()
-            except BackendError:
-                pass
-            reasons = ", ".join(e.name for e in slow.errors) or "no error reported"
-            self._emit("on_armed", False, None)
-            self._emit("on_message", "error", f"The {self._dev.name} switched the motor off ({reasons}).")
         self._emit("on_slow", slow)
+        if self.armed and (slow.errors or slow.state != MotorState.CLOSED_LOOP):
+            reasons = ", ".join(e.name for e in slow.errors) or "closed loop no longer confirmed"
+            self._do_estop(f"{self._dev.name}: {reasons}.")
+        elif was_calibrating and self._state == MotorState.IDLE:
+            self._do_refresh_readiness()
 
     def _derive(self, t: float, fast) -> Sample:
         return make_sample(self.model, t, fast, self.latest_slow, self._pos_zero, self._state)
@@ -581,20 +630,23 @@ class AcquisitionWorker:
 
     # --- connection ------------------------------------------------------------------------
     def _do_connect(self, request: ConnectRequest) -> None:
-        if self._dev is not None:
-            self._do_disconnect("Reconnecting")
+        if self._dev is not None and not self._do_disconnect("Reconnecting"):
+            return
         self._emit("on_connection", ConnectionStatus("connecting", "Connecting…"))
         dev = None
         try:
             dev, sim = open_controller(request)
-            dev.motor_kt = self.model.kt_motor
             info = dev.read_info()
             dev.remember_config()
             readiness = dev.readiness()
             fast = dev.read_fast()
-        except BackendError as exc:
+        except Exception as exc:
+            log.exception("Could not connect to controller")
             if dev is not None:
-                dev.close()
+                try:
+                    dev.close()
+                except Exception:
+                    log.exception("Could not close the failed connection")
             self._emit("on_connection", ConnectionStatus("failed", str(exc)))
             return
         self._dev, self.sim = dev, sim
@@ -608,6 +660,7 @@ class AcquisitionWorker:
         self._last_slow = self._last_emit = self._last_feed = -math.inf
         self._failures = 0
         self._rate_t0 = None
+        self.sample_rate = 0.0
         self._pos_zero = self._position_target = fast.pos
         self._emit("on_connection", ConnectionStatus("connected", f"Connected via {dev.description}", info, readiness))
         if readiness.state == MotorState.CLOSED_LOOP:
@@ -622,49 +675,60 @@ class AcquisitionWorker:
                        f"Firmware {info.firmware} has ASCII-protocol bugs that can block arming over USB serial. "
                        "Use the 'Official ODrive library' connection or update the firmware to 0.5.6.")
 
-    def _do_disconnect(self, reason: str) -> None:
+    def _do_disconnect(self, reason: str) -> bool:
+        """Return False if an unconfirmed stop should prevent an automatic reconnect."""
         if self._dev is None:
-            return
+            return True
         if self._proc is not None:
             self._proc.finish(False, "Disconnected.", None)
             self._emit("on_procedure", replace(self._proc.status))
             self._proc = None
+        needs_stop = (self.armed or self._state == MotorState.CLOSED_LOOP
+                      or self._state in CALIBRATION_STATES or self._dev.watchdog_on)
+        if needs_stop and not self._safe_estop():
+            self._lost("disconnecting", stop_failed=True)
+            return False
         try:
-            if self.armed or self._state == MotorState.CLOSED_LOOP:
-                self._dev.disarm()
             self._dev.restore_config()
         except BackendError as exc:
-            log.warning("Problem while disconnecting: %s", exc)
+            text = f"Could not confirm restoration of controller settings. Check them before use. {exc}"
+            log.warning("%s", text)
+            self._emit("on_message", "warning", text)
+            reason += f". {text}"
         self._close()
         self._emit("on_armed", False, None)
         self._emit("on_connection", ConnectionStatus("disconnected", reason))
+        return True
 
-    def _lost(self, message: str) -> None:
+    def _lost(self, message: str, *, stop_failed: bool = False) -> None:
+        if self._dev is None:
+            return
         log.error("Connection lost: %s", message)
+        if not stop_failed and (self.armed or self._state in CALIBRATION_STATES
+                                or self._state == MotorState.CLOSED_LOOP or self._dev.watchdog_on):
+            # Reading may have failed while the write side still works, including on
+            # plain Commander sketches without a watchdog.
+            stop_failed = not self._safe_estop()
         if self._proc is not None:
             self._proc.finish(False, "Connection lost.", None)
             self._emit("on_procedure", replace(self._proc.status))
             self._proc = None
-        was_armed = self.armed
-        dev = self._dev
-        watchdog = bool(dev and dev.watchdog_on)
-        name = dev.name if dev else "controller"
         self._close()
         self._emit("on_armed", False, None)
         text = f"Connection lost: {message}."
-        if was_armed and watchdog:
-            text += f" The {name}'s watchdog switches the motor off within about a second."
-        elif was_armed:
-            text += (f" The {name} has no watchdog running, so the motor may still be on: switch off its power "
-                     "supply.")
-        self._emit("on_connection", ConnectionStatus("disconnected", text))
+        if stop_failed:
+            text += " Motor stop was not confirmed. The motor may still be on. Use the hardware power cutoff."
+            log.error(text)
+        self._emit("on_connection", ConnectionStatus("disconnected", text, stop_failed=stop_failed))
 
     def _close(self) -> None:
+        self._flush(self._clock())
+        self._motion_token = object()
         if self._dev is not None:
             try:
                 self._dev.close()
             except Exception:
-                pass
+                log.exception("Closing the controller failed")
         self._dev = None
         self.sim = None
         self.armed, self.armed_mode = False, None
@@ -672,30 +736,54 @@ class AcquisitionWorker:
 
     # --- arming and control ----------------------------------------------------------------
     def _arm(self, mode: ControlMode, vel_limit: float | None, max_current: float | None,
-             torque_mode_vel_limit: bool) -> None:
+             torque_mode_vel_limit: bool, *, token: object | None = None) -> None:
         dev = self._require_device()
+        if token is None:
+            token = self._motion_token
+
+        def cancelled() -> bool:
+            return self._abort_requested() or token is not self._motion_token
+
+        if cancelled():
+            raise ArmError("Stopped before arming.")
+        if mode not in (ControlMode.TORQUE, ControlMode.VELOCITY, ControlMode.POSITION):
+            raise ArmError("Choose torque, speed or position mode.")
+        if self._state in CALIBRATION_STATES:
+            raise ArmError("Wait for the motor calibration to finish.")
         vel_limit = self.limits.max_motor_speed if vel_limit is None else vel_limit
         max_current = self.limits.max_current if max_current is None else min(max_current, self.limits.max_current)
         if self.armed:
             dev.set_limits(vel_limit=vel_limit, current_lim=max_current)
-            dev.change_mode(mode, torque_mode_vel_limit=torque_mode_vel_limit)
+            dev.change_mode(mode, torque_mode_vel_limit=torque_mode_vel_limit, should_abort=cancelled)
         else:
-            dev.arm(mode, vel_limit=vel_limit, current_lim=max_current, torque_mode_vel_limit=torque_mode_vel_limit,
-                    watchdog_timeout=self._watchdog_timeout, should_abort=self._estop.is_set)
+            try:
+                dev.arm(mode, vel_limit=vel_limit, current_lim=max_current, torque_mode_vel_limit=torque_mode_vel_limit,
+                        watchdog_timeout=self._watchdog_timeout, should_abort=cancelled)
+            except BackendError:
+                # The enable command may have reached the board even if its reply did not.
+                self._do_estop()
+                raise
+        if cancelled():
+            # Cancellation may have arrived during the last enable write. Even
+            # though self.armed is still false, the board may now be running.
+            self._do_estop("Stopped while arming.")
+            raise ArmError("Stopped while arming.")
         self.armed, self.armed_mode = True, mode
-        self._armed_vel_limit = vel_limit
+        self._armed_vel_limit = min(self.limits.max_motor_speed, vel_limit)
         self._overspeed_count = 0
         self._state = int(MotorState.CLOSED_LOOP)
         self._last_feed = self._clock()
-        if mode == ControlMode.POSITION and self._latest is not None:
-            self._position_target = self._latest.pos
-            self._cmd_position = self._latest.pos
-            self._profile_vel = 0.0
-        elif mode == ControlMode.VELOCITY:
-            self._target_speed = 0.0
-            self._cmd_speed = 0.0
-        self._last_profile_t = self._clock()
+        self._reset_manual_profile()
         self._emit("on_armed", True, mode)
+
+    def _reset_manual_profile(self) -> None:
+        # Match the controller's neutral setpoints on every transition, including re-entry.
+        if self.armed_mode == ControlMode.POSITION:
+            # The shaft may have moved by hand since the last sample.
+            self._position_target = self._cmd_position = self._require_device().read_fast().pos
+        self._profile_vel = 0.0
+        self._target_speed = self._cmd_speed = 0.0
+        self._last_profile_t = self._clock()
 
     def _do_arm(self, mode: ControlMode) -> None:
         if self._proc is not None:
@@ -704,6 +792,8 @@ class AcquisitionWorker:
         try:
             self._arm(mode, None, None, True)
         except ArmError as exc:
+            if self.armed:
+                self._do_estop(str(exc))
             details = "; ".join(f"{e.name}: {e.explanation}" for e in exc.errors)
             self._emit("on_message", "error", f"{exc}{' ' + details if details else ''}")
             self._emit("on_armed", False, None)
@@ -721,8 +811,8 @@ class AcquisitionWorker:
         if cap_out < 0.95 * full:
             self._emit("on_message", "info",
                        f"Torque mode: at standstill the {self._dev.name} caps torque at about {cap_out:.3g} N·m "
-                       f"(speed limit × vel_gain). Raise the speed limit in Setup for more, or use the Stall test, "
-                       f"which handles this automatically.")
+                       "(speed limit × vel_gain). The Stall test adjusts this limit temporarily and requires "
+                       "a securely blocked output.")
 
     def _do_disarm(self) -> None:
         if self._proc is not None:
@@ -730,36 +820,57 @@ class AcquisitionWorker:
             self._end_procedure(force_disarm=True)
             return
         dev = self._require_device()
-        dev.disarm()
+        # Cancelling an arm before it ran must leave an idle, read-only session untouched.
+        if self.armed or self._state != MotorState.IDLE or dev.watchdog_on:
+            dev.disarm()
         self.armed, self.armed_mode = False, None
         self._state = int(MotorState.IDLE)
         self._emit("on_armed", False, None)
 
-    def _do_estop(self) -> None:
-        self._safe_estop()
+    def _handle_stop(self) -> bool:
+        if self._estop.is_set():
+            self._estop.clear()
+            self._do_estop()
+            return True
+        return self._stop.is_set()
+
+    def _do_estop(self, reason: str = "Emergency stop.") -> None:
+        self._motion_token = object()
+        if not self._safe_estop():
+            self._lost(reason, stop_failed=True)
+            return
         if self._proc is not None:
-            self._proc.finish(False, "Emergency stop.", None)
+            self._proc.finish(False, reason, None)
             self._emit("on_procedure", replace(self._proc.status))
             self._proc = None
         self.armed, self.armed_mode = False, None
         self._state = int(MotorState.IDLE) if self._dev else self._state
         self._emit("on_armed", False, None)
-        self._emit("on_message", "warning", "STOP: motor switched off.")
+        if self._dev:
+            if reason == "Emergency stop.":
+                self._emit("on_message", "warning", "STOP: motor switched off.")
+            else:
+                self._emit("on_message", "error", f"{reason} STOP: motor switched off.")
 
-    def _safe_estop(self) -> None:
-        if self._dev is not None:
-            try:
-                self._dev.estop()
-            except Exception:
-                log.exception("E-stop failed")
+    def _safe_estop(self) -> bool:
+        if self._dev is None:
+            return True
+        try:
+            return self._dev.estop()
+        except Exception:
+            log.exception("E-stop failed")
+            return False
 
     def _do_change_mode(self, mode: ControlMode) -> None:
         if not self.armed or self._proc is not None:
             return
-        self._require_device().change_mode(mode)
+        if mode not in (ControlMode.TORQUE, ControlMode.VELOCITY, ControlMode.POSITION):
+            raise ArmError("Choose torque, speed or position mode.")
+        token = self._motion_token
+        self._require_device().change_mode(
+            mode, should_abort=lambda: self._abort_requested() or token is not self._motion_token)
         self.armed_mode = mode
-        if mode == ControlMode.POSITION and self._latest is not None:
-            self._position_target = self._latest.pos
+        self._reset_manual_profile()
         self._emit("on_armed", True, mode)
         if mode == ControlMode.TORQUE:
             self._warn_torque_mode_cap()
@@ -771,7 +882,7 @@ class AcquisitionWorker:
         if not self._manual_ok(ControlMode.TORQUE):
             return
         limit = self.model.max_output_torque(self.limits.max_current)
-        torque_out = max(-limit, min(limit, torque_out))
+        torque_out = _clamp(torque_out, limit)
         self._dev.set_current(self.model.current_for_output_torque(torque_out))
 
     def _do_set_speed(self, rpm: float) -> None:
@@ -779,17 +890,17 @@ class AcquisitionWorker:
             return
         turns_s = self.model.motor_turns_per_s_from_output_rpm(rpm)
         limit = self.limits.max_motor_speed
-        self._target_speed = max(-limit, min(limit, turns_s))
+        self._target_speed = _clamp(turns_s, limit)
 
     def _do_set_angle(self, angle_deg: float) -> None:
         if not self._manual_ok(ControlMode.POSITION):
             return
-        self._position_target = self._pos_zero + self.model.motor_turns_from_output_deg(angle_deg)
+        self._position_target = _finite(self._pos_zero + self.model.motor_turns_from_output_deg(angle_deg))
 
     def _do_jog(self, delta_deg: float) -> None:
         if not self._manual_ok(ControlMode.POSITION):
             return
-        self._position_target += self.model.motor_turns_from_output_deg(delta_deg)
+        self._position_target = _finite(self._position_target + self.model.motor_turns_from_output_deg(delta_deg))
 
     def _update_manual_profile(self, now: float) -> None:
         if not self.armed or self._proc is not None or self._dev is None:
@@ -799,11 +910,11 @@ class AcquisitionWorker:
         if dt <= 0.0 or dt > 0.2:
             dt = 0.02
 
-        # Smooth acceleration in motor turns/s^2 (reaches full speed smoothly in ~1.5 sec)
-        max_accel = max(0.5, self.limits.max_motor_speed * 1.0)
+        # Acceleration in motor turns/s².
+        max_accel = max(0.5, self.limits.max_motor_speed)
 
         if self.armed_mode == ControlMode.VELOCITY:
-            if abs(self._target_speed - self._cmd_speed) > 1e-4:
+            if self._target_speed != self._cmd_speed:
                 step = max_accel * dt
                 if abs(self._target_speed - self._cmd_speed) <= step:
                     self._cmd_speed = self._target_speed
@@ -813,24 +924,21 @@ class AcquisitionWorker:
 
         elif self.armed_mode == ControlMode.POSITION:
             dist = self._position_target - self._cmd_position
-            if abs(dist) < 1e-4 and abs(self._profile_vel) < 1e-3:
-                if abs(self._cmd_position - self._position_target) > 1e-5:
-                    self._cmd_position = self._position_target
-                    self._profile_vel = 0.0
-                    self._dev.set_position(self._cmd_position, 0.0)
+            if not dist:
+                self._profile_vel = 0.0
+                return
+            v_stop = math.sqrt(2.0 * max_accel * abs(dist))
+            v_target = math.copysign(min(v_stop, self.limits.max_motor_speed), dist)
+            dv = max_accel * dt
+            self._profile_vel += max(-dv, min(dv, v_target - self._profile_vel))
+            step = self._profile_vel * dt
+            # The continuous stopping distance can be shorter than one sample.
+            if step * dist > 0 and abs(step) >= abs(dist):
+                self._cmd_position = self._position_target
+                self._profile_vel = 0.0
             else:
-                v_stop = math.sqrt(2.0 * max_accel * abs(dist))
-                v_limit = min(v_stop, self.limits.max_motor_speed)
-                v_target = math.copysign(v_limit, dist)
-
-                dv = max_accel * dt
-                if abs(v_target - self._profile_vel) <= dv:
-                    self._profile_vel = v_target
-                else:
-                    self._profile_vel += math.copysign(dv, v_target - self._profile_vel)
-
-                self._cmd_position += self._profile_vel * dt
-                self._dev.set_position(self._cmd_position, 0.0)
+                self._cmd_position += step
+            self._dev.set_position(self._cmd_position, 0.0)
 
     def _do_zero_angle(self) -> None:
         if self._latest is not None:
@@ -838,12 +946,15 @@ class AcquisitionWorker:
 
     def _do_set_model(self, model: TorqueModel) -> None:
         self.model = model
-        if self._dev is not None:
-            self._dev.motor_kt = model.kt_motor
 
     def _do_set_limits(self, limits: Limits) -> None:
         self.limits = limits
         if self.armed and self._proc is None and self._dev is not None:
+            self._target_speed = _clamp(self._target_speed, limits.max_motor_speed)
+            self._profile_vel = _clamp(self._profile_vel, limits.max_motor_speed)
+            if self.armed_mode == ControlMode.VELOCITY and abs(self._cmd_speed) > limits.max_motor_speed:
+                self._cmd_speed = _clamp(self._cmd_speed, limits.max_motor_speed)
+                self._dev.set_velocity(self._cmd_speed)
             self._dev.set_limits(vel_limit=limits.max_motor_speed, current_lim=limits.max_current)
             self._armed_vel_limit = limits.max_motor_speed
 
@@ -859,16 +970,23 @@ class AcquisitionWorker:
 
     def _do_calibrate(self) -> None:
         dev = self._require_device()
+        if self.armed or self._state != MotorState.IDLE:
+            self._emit("on_message", "warning", "Wait for the motor to be idle before calibration.")
+            return
         if not dev.capabilities.motor_calibration:
             dev.start_calibration()  # raises, saying why it can't
             return
-        if self.armed:
-            self._do_disarm()
         self._emit("on_message", "info",
                    "Motor calibration started: the motor turns slowly for a few seconds. Keep the output free to move.")
+        # The request can reach the hardware before a communication error is reported.
+        self._state = int(MotorState.CALIBRATING)
+        self._last_slow = -math.inf
         dev.start_calibration()
 
     def _do_apply_kt(self, kt: float) -> None:
+        if self.armed or self._state != MotorState.IDLE:
+            self._emit("on_message", "warning", "Switch the motor off before changing the torque constant.")
+            return
         self._require_device().apply_torque_constant(kt)
         self._emit("on_message", "info",
                    f"Torque constant set to {kt:.5f} N·m/A on the {self._dev.name} (until it restarts).")
@@ -877,6 +995,8 @@ class AcquisitionWorker:
     def _do_refresh_readiness(self) -> None:
         dev = self._require_device()
         self.readiness = dev.readiness()
+        if self.readiness.state is not None:
+            self._state = self.readiness.state
         self._emit("on_readiness", self.readiness)
 
     def _do_configure_sim(self, changes: dict) -> None:
@@ -908,9 +1028,26 @@ class AcquisitionWorker:
         if self._proc is not None:
             self._emit("on_message", "warning", "A test is already running.")
             return
-        sample = self._latest or self._derive(self._clock() - self._t0, self._dev.read_fast())
         try:
+            token = self._motion_token
+            # Carry the same cancellation check through the procedure's own
+            # preflight reads, such as the speed test's motor parameters.
+            self._ctx = _ProcedureContext(self)
+            self._read_slow(self._clock())
+            if token is not self._motion_token or self._abort_requested():
+                raise ProcedureError("Stopped before the test started.")
+            fast = self._dev.read_fast()
+            if token is not self._motion_token or self._abort_requested():
+                raise ProcedureError("Stopped before the test started.")
+            sample = self._derive(self._clock() - self._t0, fast)
+            self._latest = sample
             procedure.begin(self._ctx, sample)
+            # A controller may take over a second to arm. Never skip the ramp.
+            procedure.t_start = self._clock() - self._t0
+        except BackendError as exc:
+            procedure.finish(False, f"Communication error: {exc}", None)
+            self._emit("on_procedure", replace(procedure.status))
+            raise
         except (ProcedureError, ArmError) as exc:
             details = "".join(f" {e.name}: {e.explanation}" for e in getattr(exc, "errors", []))
             procedure.finish(False, f"{exc}{details}", None)
@@ -918,7 +1055,19 @@ class AcquisitionWorker:
             if self.armed and not procedure.keep_armed:
                 self._do_disarm()
             return
+        except Exception:
+            # Until begin() returns the test isn't registered as _proc, so the
+            # loop's usual emergency cleanup cannot notify its waiting UI.
+            log.exception("Unexpected error starting %s", procedure.name)
+            self._do_estop("Internal error starting the test.")
+            procedure.finish(False, "Internal error starting the test (see log).", None)
+            self._emit("on_procedure", replace(procedure.status))
+            return
         self._proc = procedure
+        if procedure.status.done:
+            # A preflight check may have a diagnostic result without starting the motor.
+            self._end_procedure()
+            return
         self._emit("on_procedure", replace(procedure.status))
 
     def _update_procedure(self, sample: Sample) -> None:
@@ -930,6 +1079,8 @@ class AcquisitionWorker:
             return
         except BackendError as exc:
             proc.finish(False, f"Communication error: {exc}", None)
+            self._end_procedure(force_disarm=True)
+            return
         if proc.status.done:
             self._end_procedure()
 
@@ -940,7 +1091,7 @@ class AcquisitionWorker:
         self._end_procedure()
 
     def _end_procedure(self, force_disarm: bool = False) -> None:
-        proc, self._proc = self._proc, None
+        proc = self._proc
         if proc is None:
             return
         if (force_disarm or not proc.keep_armed) and self.armed and self._dev is not None:
@@ -948,6 +1099,11 @@ class AcquisitionWorker:
             self.armed, self.armed_mode = False, None
             self._state = int(MotorState.IDLE)
             self._emit("on_armed", False, None)
+        elif self.armed and self.armed_mode == ControlMode.POSITION and self._dev:
+            # Stop a partial sweep without releasing the weight or continuing to feed velocity.
+            self._dev.set_position(self._cmd_position, 0.0)
+        self._proc = None
+        self._flush(self._clock())
         self._emit("on_procedure", replace(proc.status))
 
     # --- helpers ---------------------------------------------------------------------------

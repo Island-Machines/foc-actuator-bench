@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from .. import APP_NAME, __version__
 from ..acquisition import AcquisitionWorker, ConnectionStatus
+from ..control import MotorState
 from ..controllers import CONTROLLER_NAMES, CONTROLLERS
 from ..diagnostics import build_report, log_dir
 from ..model_export import record_result
@@ -54,7 +55,7 @@ class _SpaceStop(QObject):
         super().__init__(window)
         self._window = weakref.ref(window)  # the application must not keep the window alive
 
-    def eventFilter(self, obj, event) -> bool:
+    def eventFilter(self, _obj, event) -> bool:
         window = self._window()
         if window is None:
             return False
@@ -83,12 +84,11 @@ class MainWindow(QMainWindow):
         self.procedure_running = False
         self._closing = False
         self._report_pending = False
+        self._returning_to_setup = False
 
         self.bridge = WorkerBridge()
         self.worker = AcquisitionWorker(self.bridge, sample_rate_hz=settings.sample_rate_hz,
                                         watchdog_timeout_s=settings.watchdog_timeout_s if settings.watchdog_enabled else None)
-        self.worker.start()
-
         self.setWindowTitle(APP_NAME)
         self.resize(1320, 840)
         self.setMinimumSize(1024, 660)
@@ -115,6 +115,7 @@ class MainWindow(QMainWindow):
         self._space_filter = _SpaceStop(self)
         QApplication.instance().installEventFilter(self._space_filter)
         self.go_to(STEP_SETUP)
+        self.worker.start()
 
     # --- layout ----------------------------------------------------------------------------
     def _header(self) -> QWidget:
@@ -134,7 +135,7 @@ class MainWindow(QMainWindow):
         self.stop_button.setObjectName("stop")
         self.stop_button.setMinimumHeight(40)
         self.stop_button.setMinimumWidth(170)
-        self.stop_button.setToolTip("Switch the motor off immediately (Esc or Space)")
+        self.stop_button.setToolTip("Request motor off (Esc or Space). Keep a hardware power cutoff within reach.")
         self.stop_button.clicked.connect(self.emergency_stop)
         row.addWidget(self.stop_button)
         return header
@@ -170,6 +171,7 @@ class MainWindow(QMainWindow):
         b.connection.connect(self._on_connection)
         b.samples.connect(self._on_samples)
         b.slow.connect(self.measure_page.set_slow)
+        b.slow.connect(self.connect_page.set_slow)
         b.readiness.connect(self._on_readiness)
         b.armed.connect(self._on_armed)
         b.procedure.connect(self._on_procedure)
@@ -178,7 +180,7 @@ class MainWindow(QMainWindow):
 
         self.setup_page.completed.connect(self._setup_completed)
         c = self.connect_page
-        c.back.connect(lambda: self.go_to(STEP_SETUP))
+        c.back.connect(self._measure_back)
         c.proceed.connect(lambda: self.go_to(STEP_MEASURE))
         c.connect_requested.connect(self.worker.connect)
         c.disconnect_requested.connect(self.worker.disconnect)
@@ -195,6 +197,9 @@ class MainWindow(QMainWindow):
         m.calibration.calibration_saved.connect(self._calibration_saved)
         m.model.result_measured.connect(self._record_model_result)
         m.model.profile_values_changed.connect(self._update_profile)
+        self._panels = {p.procedure_name: p for p in (m.stall, m.hold, m.calibration, *m.model.test_panels)}
+        for panel in self._panels.values():
+            panel.start_requested.connect(self._start_procedure)
 
     # --- navigation ------------------------------------------------------------------------
     def go_to(self, step: int) -> None:
@@ -207,14 +212,15 @@ class MainWindow(QMainWindow):
                              done=[self.setup_done, self.connected, False])
         messages = {STEP_SETUP: "Enter your actuator's values, then press Next.",
                     STEP_CONNECT: "Connect to the controller or the simulator.",
-                    STEP_MEASURE: "Measuring. Press STOP or Esc at any time to switch the motor off."}
+                    STEP_MEASURE: "Measuring. Press STOP or Esc to request motor off."}
         self.statusBar().showMessage(messages[step])
 
     def _step_clicked(self, step: int) -> None:
-        if self.stack.currentIndex() == STEP_SETUP and step > STEP_SETUP:
+        current = self.stack.currentIndex()
+        if current == STEP_SETUP or step == current or self._returning_to_setup:
             return  # leave the setup page through its Next button so values are validated and applied
-        if step == STEP_SETUP:
-            self._measure_back()
+        if step < current:
+            self._measure_back(step)
         else:
             self.go_to(step)
 
@@ -222,8 +228,16 @@ class MainWindow(QMainWindow):
         self.profile = profile
         self.setup_done = True
         self._apply_profile()
-        save_settings(self.settings)
-        self.go_to(STEP_MEASURE if self.connected else STEP_CONNECT)
+        self.go_to(STEP_CONNECT)
+        self._save_settings()
+
+    def _save_settings(self) -> bool:
+        try:
+            save_settings(self.settings)
+        except (OSError, ValueError) as exc:
+            self._on_message("warning", f"Could not save settings. Changes apply to this session only. {exc}")
+            return False
+        return True
 
     def _apply_profile(self) -> None:
         profile, s = self.profile, self.settings
@@ -235,17 +249,32 @@ class MainWindow(QMainWindow):
         self.measure_page.settings = s
         self.measure_page.set_profile(profile)
 
-    def _measure_back(self) -> None:
+    def _measure_back(self, step: int = STEP_SETUP) -> None:
+        if self._returning_to_setup or (self.connect_page.status and self.connect_page.status.state == "connecting"):
+            return
         if self.procedure_running:
             QMessageBox.information(self, "Test running", "Stop the running test first.")
             return
-        if self.measure_page.armed:
+        slow = self.measure_page.slow
+        if self.connected and (self.measure_page.armed or (slow and slow.state == MotorState.CLOSED_LOOP)):
+            destination = "Setup" if step == STEP_SETUP else "Connect"
             answer = QMessageBox.question(self, "Switch the motor off?",
-                                          "The motor is on. Switch it off and go back to Setup?")
+                                          f"Support any load first. Switch off the motor and go back to {destination}?")
             if answer != QMessageBox.Yes:
                 return
+        if self.connected and step == STEP_SETUP:
+            # A new Setup may select another actuator, axis or protocol. Finish the old
+            # recording and release that controller before editing any of its metadata.
+            self._returning_to_setup = True
+            self.measure_page.set_busy(True)
+            self.connect_page.proceed_button.setEnabled(False)
+            self.connect_page.connect_button.setEnabled(False)
+            self.worker.disconnect()
+            return
+        if self.connected:
             self.worker.disarm()
-        self.go_to(STEP_SETUP)
+            self.worker.refresh_readiness()
+        self.go_to(step)
 
     # --- worker events ---------------------------------------------------------------------
     def _on_connection(self, status: ConnectionStatus) -> None:
@@ -258,15 +287,21 @@ class MainWindow(QMainWindow):
             sim = status.info.backend_kind == "simulator" if status.info else False
             self.measure_page.set_connection(True, status.info, sim, self.settings.sim_scenario)
             self.measure_page.set_profile(self.profile)
-            save_settings(self.settings)
+            self._save_settings()
         elif status.state in ("disconnected", "failed"):
             self.measure_page.set_connection(False)
             self.procedure_running = False
             self.measure_page.set_busy(False)
             self._stop_recording()
-            if was_connected and "lost" in status.message.lower() and not self._closing:
+            if status.stop_failed:
+                QMessageBox.critical(self, "Motor stop unconfirmed", status.message)
+            elif was_connected and "lost" in status.message.lower() and not self._closing:
                 QMessageBox.warning(self, "Connection lost", status.message)
-            if was_connected and self.stack.currentIndex() == STEP_MEASURE:
+            if self._returning_to_setup:
+                self._returning_to_setup = False
+                self.setup_done = False
+                self.go_to(STEP_SETUP)
+            elif was_connected and self.stack.currentIndex() == STEP_MEASURE:
                 self.go_to(STEP_CONNECT)
         self.steps.set_state(self.stack.currentIndex(), enabled=[True, self.setup_done, self.connected],
                              done=[self.setup_done, self.connected, False])
@@ -282,8 +317,7 @@ class MainWindow(QMainWindow):
             try:
                 self.recorder.write(batch)
             except OSError as exc:
-                self._stop_recording()
-                QMessageBox.critical(self, "Recording stopped", f"Could not write the recording: {exc}")
+                self._stop_recording(error=exc)
                 return
             self.measure_page.set_record_text(
                 f"Recording {self.recorder.path.name} · {self.recorder.rows} samples · {self.recorder.stats.duration:.1f} s")
@@ -295,17 +329,21 @@ class MainWindow(QMainWindow):
         log.log({"error": logging.ERROR, "warning": logging.WARNING}.get(level, logging.INFO), "%s", text)
         self.measure_page.show_message(level, text)
         self.statusBar().showMessage(text, 10000)
-        if level == "error" and self.stack.currentIndex() == STEP_CONNECT:
+        if level == "error" and not self._closing and self.stack.currentIndex() == STEP_CONNECT:
             QMessageBox.warning(self, self._controller_title(), text)
 
     def _controller_title(self) -> str:
         info = self.connection_status.info if self.connection_status else None
         return info.controller if info else CONTROLLER_NAMES.get(self.profile.controller, "Controller")
 
+    def _start_procedure(self, procedure) -> None:
+        # Lock every panel now, including while the worker waits for hardware to arm.
+        self.procedure_running = True
+        self.measure_page.set_busy(True)
+        self.worker.start_procedure(procedure)
+
     def _on_procedure(self, status: ProcedureStatus) -> None:
-        m = self.measure_page
-        panels = {p.procedure_name: p for p in (m.stall, m.hold, m.calibration, *m.model.test_panels)}
-        panel = panels.get(status.name)
+        panel = self._panels.get(status.name)
         if panel is None:
             return
         self.procedure_running = not status.done
@@ -320,14 +358,20 @@ class MainWindow(QMainWindow):
     def _save_result(self, status: ProcedureStatus, panel) -> None:
         slug = status.name.lower().replace(" ", "_")
         try:
-            folder = save_test_result(self.settings.data_path, slug, status.result, self._metadata())
-            self.measure_page.plots.save_image(str(folder / "chart.png"))
-            if hasattr(panel, "chart"):
-                panel.chart.save_image(str(folder / "result.png"))
+            result = {**status.result, "success": status.success, "message": status.message}
+            folder = save_test_result(self.settings.data_path, slug, result, self._metadata())
+            missing = []
+            if not self.measure_page.plots.save_latest(self.measure_page.buffer, str(folder / "chart.png")):
+                missing.append("chart.png")
+            if (hasattr(panel, "chart") and result.get("series")
+                    and not panel.chart.save_image(str(folder / "result.png"))):
+                missing.append("result.png")
         except OSError as exc:
             panel.message.setText(panel.message.text() + f"\nCould not save the results: {exc}")
             return
         panel.show_saved(str(folder))
+        if missing:
+            panel.message.setText(panel.message.text() + f"\nCould not save {', '.join(missing)}.")
 
     # --- recording -------------------------------------------------------------------------
     def _metadata(self) -> dict:
@@ -359,48 +403,69 @@ class MainWindow(QMainWindow):
         if on:
             path = self.settings.data_path / f"{timestamp()}_recording.csv"
             try:
-                self.recorder = CsvRecorder(path, self._metadata())
+                self.recorder = CsvRecorder(path, self._metadata(), unique=True)
             except OSError as exc:
                 QMessageBox.critical(self, "Can't record", f"Could not create {path}: {exc}")
                 self.measure_page.record_button.setChecked(False)
                 return
-            self.measure_page.set_record_text(f"Recording to {path}")
+            self.measure_page.set_record_text(f"Recording to {self.recorder.path}")
         else:
             self._stop_recording()
 
-    def _stop_recording(self) -> None:
+    def _stop_recording(self, error: OSError | None = None) -> None:
         if self.recorder is None:
             return
         recorder, self.recorder = self.recorder, None
-        summary = recorder.close()
+        if self.measure_page.record_button.isChecked():
+            self.measure_page.record_button.blockSignals(True)
+            self.measure_page.record_button.setChecked(False)
+            self.measure_page.record_button.setText("●  Record")
+            self.measure_page.record_button.blockSignals(False)
+        try:
+            summary = recorder.close()
+        except OSError as exc:
+            error = error or exc
+        if error:
+            text = f"Recording incomplete. Could not finish {recorder.path.name}: {error}"
+            self.measure_page.set_record_text(text)
+            self._on_message("warning", text)
+            if not self._closing:
+                QMessageBox.critical(self, "Recording stopped", text)
+            return
         f = TORQUE_UNITS[self.profile.unit]
         u = self.profile.unit
         self.measure_page.set_record_text(
             f"Saved {recorder.path.name}: {recorder.rows} samples over {summary['duration_s']:.1f} s · "
             f"peak {summary['peak_abs_Nm'] * f:.4g} {u} · mean {summary['mean_Nm'] * f:.4g} {u} · "
             f"RMS {summary['rms_Nm'] * f:.4g} {u}")
-        if self.measure_page.record_button.isChecked():
-            self.measure_page.record_button.blockSignals(True)
-            self.measure_page.record_button.setChecked(False)
-            self.measure_page.record_button.setText("●  Record")
-            self.measure_page.record_button.blockSignals(False)
 
     # --- calibration -----------------------------------------------------------------------
     def _calibration_saved(self, fit) -> None:
+        self._stop_recording()
         details = fit.to_dict()
+        details["origin"] = self._result_origin()
         self.setup_page.set_calibration(fit.k_out_nm_per_a, date.today().isoformat(), details)
         self.profile = self.setup_page.current_profile()
         self.settings.upsert_profile(self.profile)
-        save_settings(self.settings)
-        self._apply_profile()
+        saved = self._save_settings()
+        self.worker.set_model(self.profile.torque_model())
+        self.connect_page.set_profile(self.profile)
+        self.measure_page.set_profile(self.profile)
+        self.measure_page.calibration.show_saved(saved)
         try:
             save_test_result(self.settings.data_path, "calibration", {"test": "calibration", **details}, self._metadata())
         except OSError as exc:
-            log.warning("Could not save the calibration summary: %s", exc)
+            self._on_message("warning", f"Could not save the calibration summary: {exc}")
 
     # --- simulation model ------------------------------------------------------------------
+    def _result_origin(self) -> str:
+        info = self.connection_status.info if self.connection_status else None
+        if info is None:
+            return "unknown"
+        return "simulator" if info.backend_kind == "simulator" else "hardware"
+
     def _record_model_result(self, test: str, result: dict) -> None:
-        record_result(self.profile, test, result)
+        record_result(self.profile, test, {**result, "origin": self._result_origin()})
         self._update_profile({"model_results": self.profile.model_results})
 
     def _update_profile(self, values: dict) -> None:
@@ -408,28 +473,30 @@ class MainWindow(QMainWindow):
         self.setup_page.update_hidden(**values)
         self.profile = self.setup_page.current_profile()
         self.settings.upsert_profile(self.profile)
-        save_settings(self.settings)
+        self._save_settings()
         self.measure_page.model.set_profile(self.profile)
 
     # --- STOP, reports, misc ---------------------------------------------------------------
     def emergency_stop(self) -> None:
         self.worker.estop()
-        self.statusBar().showMessage("STOP: motor switched off.", 5000)
+        self.statusBar().showMessage("STOP requested.", 5000)
 
     def open_data_folder(self) -> None:
-        self.settings.data_path.mkdir(parents=True, exist_ok=True)
         self._open_path(self.settings.data_path)
 
     def choose_data_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Choose the data folder", str(self.settings.data_path))
         if folder:
             self.settings.data_dir = folder
-            save_settings(self.settings)
+            self._save_settings()
 
-    @staticmethod
-    def _open_path(path: Path) -> None:
-        path.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+    def _open_path(self, path: Path) -> None:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                raise OSError("No file manager opened the folder.")
+        except OSError as exc:
+            QMessageBox.warning(self, "Cannot open folder", f"Could not open {path}: {exc}")
 
     def save_debug_report(self) -> None:
         self._report_pending = True
@@ -447,10 +514,14 @@ class MainWindow(QMainWindow):
             return
         extra = {"log_file": str(self.log_path) if self.log_path else None,
                  "recent_messages": self.measure_page.log_view.toPlainText().splitlines()[-100:]}
-        Path(path).write_text(build_report(snapshot, self.settings, extra), encoding="utf-8")
+        try:
+            Path(path).write_text(build_report(snapshot, self.settings, extra), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Cannot save report", f"Could not save {path}: {exc}")
+            return
         QMessageBox.information(self, "Debug report saved",
-                                f"Saved {path}.\n\nSend this file to whoever helps you with the setup. "
-                                "It contains the app/OS versions, controller settings and recent log messages.")
+                                f"Saved {path}.\n\nReview it before sharing. It includes your current profile, "
+                                "file paths, serial ports, device details, settings and recent log messages.")
 
     def about(self) -> None:
         QMessageBox.about(self, f"About {APP_NAME}",
@@ -460,12 +531,18 @@ class MainWindow(QMainWindow):
                           f"Python {sys.version.split()[0]} · MIT licence")
 
     def closeEvent(self, event) -> None:
+        if self._closing:
+            event.accept()
+            return
         self._closing = True
         QApplication.instance().removeEventFilter(self._space_filter)
+        self._report_pending = False
+        if not self.worker.shutdown():
+            QMessageBox.critical(self, "Motor stop unconfirmed",
+                                 "The controller is still busy. The motor may still be on. Use the hardware power cutoff.")
+        # Shutdown flushes the worker's pending batch. Deliver only our queued signals,
+        # without processing new user input or timers inside closeEvent.
+        QApplication.sendPostedEvents(self, QEvent.MetaCall)
         self._stop_recording()
-        self.worker.shutdown()
-        try:
-            save_settings(self.settings)
-        except OSError as exc:
-            log.warning("Could not save settings: %s", exc)
+        self._save_settings()
         event.accept()

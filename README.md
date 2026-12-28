@@ -11,25 +11,27 @@ its own controller, and export one model each. Runs on **Windows**,
 Formerly *ODrive Actuator Bench* and, before that, *ODrive Torque Meter*: settings, profiles and
 the data folder carry over on the first start.
 
-![Measure screen during a stall test](docs/images/measure.png)
+![Simulator results after a stall test](docs/images/measure.png)
+
+The screenshots show simulated loads. Choose limits for your own motor, driver and fixture
+before connecting hardware.
 
 ## What it does
 
 - **Live torque**: big output-torque readout with peak, mean and RMS, plus motor current, speed,
   angle, bus voltage, power and temperature, with live charts.
-- **Stall test (peak torque)**: press the arm against a fixed object; the app ramps the torque up to
-  your target, holds it briefly and releases. It stops by itself if the arm moves.
+- **Stall test (peak torque)**. Secure the arm against a rigid stop. The app ramps up to the target,
+  holds it briefly and releases. It requests a stop if movement exceeds the configured angle.
 - **Hold test (holding torque)**: the motor holds its position while you apply a load.
 - **Operational torque**: watch and record torque while the actuator runs (motor off, or in torque,
   speed or position control).
 - **Weight calibration**: hang known weights on a lever arm to measure the real torque per amp
   (corrects an inexact motor constant) and how much of it is left after gearbox friction.
-- **Simulation model**: tests that measure what a robot simulator needs, each set up and stopped
-  safely by the app, and an export of every value with where it came from. See
+- **Simulation model** tests measure the joint and export the values with their sources. See
   [Measuring an actuator for robot simulation](docs/simulation-model.md).
 - **Recording**: every sample to CSV (opens in Excel/Numbers), plus a results folder per test.
-- **Safety**: STOP button (Esc / Space), limits you set first, the controller's watchdog, motor off on
-  exit.
+- **Motor controls** include a STOP request, command limits and support for controller watchdogs.
+  Read [Safety](#safety) before connecting hardware.
 
 ## How the torque is measured
 
@@ -45,19 +47,23 @@ After a weight calibration the app uses the measured value instead:
 `output torque = K_cal × Iq`.
 
 How accurate is it?
-- Without calibration, expect roughly **±10–20 %** (KV from a datasheet is approximate, and gearbox
-  losses are unknown).
-- With the weight calibration, a few percent for the torque **before gearbox friction**. The calibration
-  averages an up and a down sweep, so friction cancels out.
+- The datasheet estimate depends on KV and gearbox losses. Check it against known loads.
+- Weight calibration estimates torque **before gearbox friction**. It averages up and down
+  sweeps to cancel the part of friction that reverses with direction. Check the fit and residuals
+  over the range you intend to use.
 - Friction takes its share when the actuator pushes or lifts, and in some gearboxes it grows with the
   load. Our 36:1 cycloidal actuator makes 65.5 N·m at 22 A by this calibration, but only about 41 N·m
   of it reaches the output. The calibration result therefore also shows the torque per amp while
-  lifting: that is what the output delivers.
+  lifting the heaviest calibration load. That value applies to the tested conditions.
 - At very high currents motors saturate magnetically, so the real peak torque can be somewhat lower
-  than the current-based number. Only an external load cell would show that.
+  than the current-based estimate. Verify delivered torque independently, for example with a load cell.
 - While the actuator accelerates, part of the torque goes into accelerating the motor and arm.
 
 ## Before you start
+
+> Secure the actuator, support any load and keep an independent power cutoff within reach.
+> Opening a serial port can reset a SimpleFOC board and **move the motor during alignment**,
+> even for a connection check. Free the output before connecting.
 
 With an **ODrive**:
 
@@ -111,9 +117,13 @@ needs internet and takes a few minutes. After that, the same command starts the 
 
 ### On every system
 
-No USB driver is needed: the ODrive's built-in USB serial port works out of the
-box, as do most USB-serial adapters for SimpleFOC boards (if one doesn't show up, install its maker's
-driver: Silicon Labs for CP210x, WCH for CH340).
+Keep the launch script, `scripts/prepare_env.py`, `requirements.txt` and `actuator_bench/` together.
+The launcher checks its local `.venv` and can retry an interrupted installation. If the environment
+uses an incompatible Python, move `.venv` aside before restarting. The launcher leaves it in place.
+
+The ODrive's USB serial port usually works with the operating system's built-in driver.
+Some USB-serial adapters need a separate driver from their manufacturer, such as Silicon Labs
+for CP210x or WCH for CH340.
 
 ### Try it without hardware
 
@@ -135,23 +145,29 @@ The app guides you through three steps: **1 Setup → 2 Connect → 3 Measure**.
 | Motor connected to (ODrive) | M0 or M1 on the ODrive. |
 | Motor command letter (SimpleFOC) | The letter the sketch registers the motor under: `M` for the bench firmware. |
 | Motor KV *or* torque constant | KV from the motor's datasheet (rpm per volt), or Kt in N·m/A if you know it. |
-| Pole pairs, phase resistance and inductance | Optional: the No-load speed test uses them when the controller doesn't know them (a SimpleFOC board usually doesn't). |
+| Pole pairs, phase resistance and inductance | The speed test uses these when the controller lacks them. A nonzero inductance requires a known pole-pair count. |
 | Gear ratio | Motor turns per output turn, e.g. `9` for a 9:1 planetary. `1` for direct drive. |
 | Gearbox efficiency | Leave 100 % if unknown; the weight calibration replaces it. |
-| Max motor current | The highest current any test may use (the controller's own limit still applies). |
-| Max output speed | Speed limit at the output for manual control and tests. |
+| Max motor current | Limit for current commands. The controller's own limits also apply. |
+| Max output speed | Output speed command limit. See [Safety](#safety) for torque mode, overshoot and stop delays. |
 | Torque unit | N·m, kgf·cm or lbf·in. Files always store N·m. |
 
-Values are checked as you type. **Next** unlocks when everything is valid. Save each actuator as its
-own profile (**Save as new profile…**): its calibration and simulation-model results stay with it.
+Values are checked as you type. **Next** unlocks when everything is valid. **Save as new profile…**
+copies the setup values and starts with empty calibration and test results. Returning to Setup
+disconnects the previous controller. Use a separate profile for simulator runs. A calibration marked
+as simulated must be disabled or removed before connecting to hardware.
 
 ### 2 · Connect
 
 ![Connect step](docs/images/connect.png)
 
-For an ODrive, choose **Auto** (recommended) and press **Connect**. Auto tries the ODrive's USB
-serial port first, then the official ODrive Python library if it's installed. For a SimpleFOC board,
-choose **USB serial (Commander)**, its port and the sketch's baud rate. The checklist then shows:
+For an ODrive, **Auto** with port auto-detection tries USB serial and can fall back to the official
+ODrive Python library. For firmware 0.5.2 and 0.5.3 it can switch to that library after the
+serial probe only if the device IDs match. Selecting a specific port keeps the connection on
+that port. With several devices attached, select the port and check the serial number and
+axis before enabling power.
+For a SimpleFOC board, choose **USB serial (Commander)**, its port and the sketch's baud rate.
+The checklist shows the following information.
 
 - firmware version
 - whether the motor and encoder are calibrated
@@ -166,8 +182,9 @@ mismatch).
 
 ### 3 · Measure
 
-- **Live readouts and charts.** Hover over the charts to read exact values. **Pause** freezes them,
-  and **Window** sets the time span. **Peak / Mean / RMS** run since the last **Reset**.
+- **Live readouts and charts.** Hover over the charts to read exact values. **Pause** freezes the
+  chart while sampling and recording continue. **Window** sets the time span. The dashboard's
+  **Peak / Mean / RMS** use the smoothed display values. CSV recordings use the raw samples.
 - **Manual control.** With the motor off you are only monitoring. **Switch motor on** in Torque,
   Speed or Position (hold) mode, then use the slider or the number field. Operational torque is
   whatever the dashboard shows while the actuator does its job; record it with **Record**.
@@ -178,8 +195,8 @@ mismatch).
   3. Press **Start stall test** and keep your hands clear.
 
   You get the peak torque, the current at the peak, the average while holding, how far the arm
-  moved and the temperature rise. If the arm moves more than the allowed angle, the test stops: it
-  wasn't a real stall.
+  moved and the temperature rise. Movement beyond the allowed angle aborts the test and triggers
+  a stop request.
 - **Hold test.** The motor holds its position while you push the arm, hang a weight or run your rig.
   You get the peak and the steady holding torque. The torque limit decides when the actuator gives
   way.
@@ -211,8 +228,8 @@ test per tab:
 | Thermal | continuous current | blocked, as for the stall test |
 | Gear ratio | the real gear ratio | turned by hand, motor off |
 
-Each tab explains its setup, and each test stops by itself if the output does what it shouldn't
-(moves when it should be clamped, sticks when it should turn). Results are kept on the profile.
+Each tab explains its setup and the conditions that abort the test. Successful results are
+kept on the profile. Driver temperature alone cannot establish a motor's continuous rating.
 **Overview and export** lists every value with where it came from (measured, calculated, from
 Setup, or not measured yet) and exports them as one JSON file for the simulator. For several
 actuators, switch profile in Setup and export each one: one file per actuator.
@@ -226,27 +243,36 @@ limitations: **[Measuring an actuator for robot simulation](docs/simulation-mode
 
 Recordings and test results go to **Documents/FOC Actuator Bench** (or the folder an earlier version
 used; change it under
-**File → Change data folder**). Each test creates a folder with `summary.json`, `data.csv` and a
-chart image. CSV files start with `#` lines listing the settings used (KV, gear ratio,
-calibration, controller and its serial number…).
+**File → Change data folder**). A saved test has a `summary.json` and, when available,
+`data.csv` and chart images. Check the test's `success` and `message` before using a partial run.
+Recording CSVs start with `#` lines for settings and device identification. The GUI adds a suffix
+if a filename is already in use. Saving a new calibration ends any open recording so one file
+uses a single torque scale.
 
 ## Safety
 
-- Clamp the actuator down and keep hands, cables and people out of the arm's path.
-- **STOP** (top right), **Esc** or **Space** switch the motor off immediately.
-- The motor never switches on by itself: the Switch motor on and Start buttons do it, within the
-  limits from Setup.
-- While the motor is on, the controller's **watchdog** is active. If the app freezes or the USB
-  cable is pulled, the controller switches the motor off within about a second. A SimpleFOC board has
-  one only with the bench firmware: with a plain sketch the motor keeps its last command.
-- In **torque mode with the output free**, the actuator accelerates up to the speed limit. The ODrive
-  holds it there; a SimpleFOC board is switched off above 1.2 × the limit (by the bench firmware at
-  once, otherwise by the app a sample later).
-- Once started, the **Simulation model tests move the output by themselves**: the friction, inertia
-  and no-load speed tests turn it, the backlash and thermal tests push it against its clamp.
-- **Stalled motors heat up fast.** Keep stall holds to a few seconds and watch the temperature.
-- Settings the app changes on the controller (limits, control mode, watchdog) are put back when you
-  disconnect. Nothing is saved permanently to it.
+- **Keep a hardware power cutoff within reach.** Clamp the actuator down, support any load that
+  could fall if torque disappears and keep people and cables clear. A controller can already be
+  active on connection. Tests and calibration can move the output without a separate manual enable.
+- **STOP** requests motor off and cancels pending motion commands. **Esc** works from the main
+  window. **Space** is reserved for typing in edit fields. Dialogs, a stalled application, blocked
+  I/O or a lost link can delay or prevent a stop. SimpleFOC startup and alignment can block serial
+  commands. If the stop is unconfirmed, assume the motor may still be on.
+- The weight sweep's own **Stop** ends the sweep and keeps holding the arm. **STOP**, disconnect
+  and shutdown request motor off and can release the weight.
+- The optional **watchdog** uses a one-second timeout by default on supported controllers.
+  It monitors communication from the worker. A frozen display can leave that worker running.
+  A plain Commander sketch can keep its last command indefinitely after losing USB.
+- **Restrain the output in torque mode.** Measured speed and current can overshoot. Some ODrive
+  torque tests temporarily increase the controller's velocity limit to allow the requested torque.
+  The app still requests a stop after two consecutive readings above 1.2 × the applicable motor
+  speed limit plus 0.1 motor turns/s. This check depends on fresh feedback. See the
+  [SimpleFOC guide](docs/simplefoc.md#what-differs-from-the-odrive) for the board-side check.
+- **Stalled motors heat up fast.** Keep stall holds short. A driver temperature reading cannot
+  tell you the winding temperature.
+- On a clean disconnect the app tries to restore temporary limits, modes and watchdog settings.
+  Check the controller after a lost link or restoration warning. **Write my Kt** intentionally
+  lasts until reboot. The app does not save controller settings to flash.
 
 ## Troubleshooting
 
@@ -256,18 +282,21 @@ calibration, controller and its serial number…).
 | "didn't answer like an ODrive" | The ODrive's USB port may be set to another protocol. Use the **Official ODrive library** connection, or in odrivetool run `odrv0.config.usb_cdc_protocol = 3` then `odrv0.save_configuration()`. |
 | Official library: "could not claim interface" | Only one program can use that connection. Close odrivetool (the USB serial connection doesn't have this limit). |
 | Motor won't switch on | Look at the Connect checklist: clear errors, and make sure the motor is calibrated and the encoder is ready. |
-| Torque mode gives less torque than set at standstill | The ODrive caps torque in torque mode to `vel_limit × vel_gain`. Raise the speed limit, or use the Stall test, which handles this automatically. |
-| `WATCHDOG_TIMER_EXPIRED` | The app stopped talking to the ODrive (cable, sleep, freeze). Clear errors and continue. |
+| Torque mode gives less torque than set at standstill | Check the ODrive torque limiter (`vel_limit × vel_gain`) and configured current and torque limits. The Stall test adjusts the velocity limit while the arm is blocked. |
+| `WATCHDOG_TIMER_EXPIRED` | Check the cable, power and host responsiveness. Resolve the interruption before clearing errors. |
 | Firmware 0.5.2 / 0.5.3 | These have ASCII-protocol bugs. Use the Official library connection or update to 0.5.6. |
 | SimpleFOC board problems | See the troubleshooting table in [the SimpleFOC guide](docs/simplefoc.md#troubleshooting). |
-| Anything else | **Help → Save debug report…** and send the file to whoever helps you. It contains versions, controller settings and recent log messages. |
+| Anything else | **Help → Save debug report…** collects versions, the current profile, file paths, serial ports, device details, settings and recent log messages. Review the file before sharing it. |
 
 ## Command-line tools
 
-These never move the motor:
+`info` and `monitor` send no motion commands. Opening a port can still reset a board and trigger
+startup alignment. SimpleFOC probes temporarily change Commander's reply format.
 
 ```
 python -m actuator_bench ports                         # list serial ports, ODrives and adapters marked
+python -m actuator_bench --sim info                    # ODrive simulator
+python -m actuator_bench --sim monitor --controller simplefoc --kv 380 --seconds 2
 python -m actuator_bench info                          # board, firmware, state, errors, configuration
 python -m actuator_bench monitor --kv 100 --gear 9     # print live torque (Ctrl+C to stop)
 python -m actuator_bench monitor --csv run.csv --seconds 30
@@ -276,7 +305,8 @@ python -m actuator_bench monitor --controller simplefoc --kv 380
 ```
 
 Run them with the app's Python: `.venv/bin/python` on macOS/Linux, `.venv\Scripts\python` on
-Windows. Add `--connection simulator` to try them without hardware.
+Windows. For `info` and `monitor`, put `--sim` before the command or `--connection simulator`
+after it. `monitor --csv` requires a new filename. For SimpleFOC, supply either `--kv` or `--kt`.
 
 ## For developers
 
@@ -286,7 +316,8 @@ actuator_bench/
   device.py            MotorController: what the app needs from any controller
   controllers/         odrive (an ODrive axis), simplefoc (a SimpleFOC motor), commander (its protocol)
   odrive_api.py        ODrive firmware 0.5.x property paths, enums, error codes with explanations
-  backends/            serial_backend (ASCII over USB), native_backend (official odrive library),
+  backends/            serial_io (shared line reader), serial_backend (ODrive ASCII over USB),
+                       native_backend (official odrive library),
                        simulator (virtual ODrive + actuator), sim_serial (fake serial port),
                        sim_simplefoc (fake SimpleFOC board on the same physics)
   acquisition.py       background worker: polling, torque, procedures, commands
@@ -299,8 +330,10 @@ actuator_bench/
   recorder.py, settings.py, diagnostics.py, cli.py
   ui/                  PySide6 interface (setup, connect and measure pages, live charts,
                        the Simulation model tab and its result charts)
-tests/                 unit, protocol, end-to-end and GUI tests (all against the simulators)
+scripts/prepare_env.py shared environment setup for the three launchers
+tests/                 unit, protocol, launcher, end-to-end and GUI tests (no hardware required)
 firmware/simplefoc_bench/   the bench firmware for SimpleFOC boards (Arduino, ESP32)
+firmware/as5047p_encoder_test/   standalone encoder check
 ```
 
 ```

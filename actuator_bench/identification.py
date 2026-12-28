@@ -79,7 +79,7 @@ class FrictionFit:
 
 
 def fit_friction(levels: list[FrictionLevel]) -> FrictionFit:
-    """Coulomb + viscous friction through the measured speeds (viscous never below zero).
+    """Coulomb + viscous friction through the measured speeds (both nonnegative).
 
     Each speed counts by how steady its readings were, and the result says how sure it is: one
     standard error, from the readings' noise or from the scatter about the line, whichever is larger.
@@ -89,16 +89,28 @@ def fit_friction(levels: list[FrictionLevel]) -> FrictionFit:
     speed = np.array([level.speed for level in levels])
     friction = np.array([level.friction for level in levels])
     errors = np.array([level.friction_error for level in levels])
+    if not np.all(np.isfinite([speed, friction, errors])) or np.any(speed <= 0):
+        raise ValueError("Friction needs finite readings at positive speeds.")
     known = bool(np.all(errors > 0))
     weights = 1.0 / errors ** 2 if known else np.ones_like(speed)
-    basis = np.column_stack([np.ones_like(speed), speed])
-    covariance = np.linalg.inv((basis.T * weights) @ basis)
-    coulomb, viscous = covariance @ (basis.T * weights) @ friction
+    # Centre the weighted regression to avoid inverting an ill-conditioned matrix.
+    centre = np.average(speed, weights=weights)
+    spread = np.sum(weights * (speed - centre) ** 2)
+    viscous = np.sum(weights * (speed - centre) * friction) / spread
+    coulomb = np.average(friction, weights=weights) - centre * viscous
+    variance_c, variance_v = 1 / weights.sum() + centre**2 / spread, 1 / spread
+    dof = len(levels) - 2
     if viscous < 0:  # friction that falls with speed: keep the average, a simulator can't use negative damping
         coulomb, viscous = float(np.average(friction, weights=weights)), 0.0
-        covariance = np.array([[1.0 / weights.sum(), 0.0], [0.0, 0.0]])
+        variance_c, variance_v = 1 / weights.sum(), 0.0
+        dof += 1
+    elif coulomb < 0:  # constrained best fit passes through the origin
+        variance_c, variance_v = 0.0, 1 / np.sum(weights * speed**2)
+        coulomb, viscous = 0.0, variance_v * np.sum(weights * speed * friction)
+        dof += 1
+    if coulomb < 0 or viscous < 0:
+        raise ValueError("Friction has the wrong sign. Check the measured current direction.")
     residuals = friction - (coulomb + viscous * speed)
-    dof = len(levels) - 2
     scatter = float((weights * residuals ** 2).sum()) / dof if dof > 0 else math.nan
     scale = max(scatter, 1.0) if known and math.isfinite(scatter) else (1.0 if known else scatter)
     ss_tot = float(((friction - friction.mean()) ** 2).sum())
@@ -108,8 +120,8 @@ def fit_friction(levels: list[FrictionLevel]) -> FrictionFit:
         bias=float(np.mean([level.bias for level in levels])),
         r_squared=1.0 - float((residuals ** 2).sum()) / ss_tot if ss_tot > 1e-12 else 1.0,
         levels=list(levels),
-        coulomb_error=math.sqrt(covariance[0, 0] * scale) if math.isfinite(scale) else math.nan,
-        viscous_error=math.sqrt(covariance[1, 1] * scale) if math.isfinite(scale) else math.nan,
+        coulomb_error=math.sqrt(variance_c * scale) if math.isfinite(scale) else math.nan,
+        viscous_error=math.sqrt(variance_v * scale) if math.isfinite(scale) else math.nan,
     )
 
 
@@ -123,12 +135,22 @@ def phasor(t: np.ndarray, x: np.ndarray, frequency: float, harmonics: int = 9) -
     """
     w = TWO_PI * frequency
     t = np.asarray(t, dtype=float)
-    span = max(float(np.ptp(t)), 1e-9) if t.size else 1.0
-    drift = (t - t.mean()) / span if t.size else t
+    x = np.asarray(x, dtype=float)
+    if (t.ndim != 1 or t.shape != x.shape or t.size < 5 or not np.all(np.isfinite([t, x]))
+            or not math.isfinite(w) or w <= 0 or np.any(np.diff(t) <= 0)):
+        raise ValueError("Need finite swing readings at increasing times and a positive frequency.")
+    span = t[-1] - t[0]
+    # Fit only harmonics resolvable at this sample rate, with enough rows for the drift terms.
+    harmonics = min(harmonics, (t.size - 3) // 2, math.ceil((t.size - 1) / (2 * span * frequency)) - 1)
+    if harmonics < 1:
+        raise ValueError("Sample rate too low to resolve the swing.")
+    drift = (t - t.mean()) / span
     columns = [np.cos(w * t), np.sin(w * t), np.ones_like(t), drift, drift * drift]
     for k in range(2, harmonics + 1):
         columns += [np.cos(k * w * t), np.sin(k * w * t)]
-    coefficients, *_ = np.linalg.lstsq(np.column_stack(columns), np.asarray(x, dtype=float), rcond=None)
+    coefficients, _, rank, _ = np.linalg.lstsq(np.column_stack(columns), x, rcond=None)
+    if rank < len(columns):
+        raise ValueError("Insufficient independent swing samples.")
     return complex(coefficients[0], -coefficients[1])
 
 
@@ -220,7 +242,8 @@ def motor_from_no_load(motor_speed: float, current: float, vbus: float, resistan
                        inductance: float, pole_pairs: int,
                        ratio: float = MAX_PHASE_VOLTAGE_PER_BUS_VOLT) -> MotorConstants:
     """Back-EMF constant from the speed the motor tops out at (``motor_speed`` in rad/s)."""
-    if motor_speed <= 0 or vbus <= 0:
+    if (not all(math.isfinite(v) for v in (motor_speed, current, vbus, resistance, inductance, pole_pairs, ratio))
+            or motor_speed <= 0 or vbus <= 0 or ratio <= 0 or resistance < 0 or inductance < 0 or pole_pairs < 0):
         raise ValueError("Need a positive no-load speed and bus voltage.")
     v = phase_voltage(vbus, ratio)
     current = abs(current)
@@ -309,10 +332,15 @@ def fit_backlash(angle: np.ndarray, torque: np.ndarray, rising: np.ndarray | Non
     """
     angle = np.asarray(angle, dtype=float)
     torque = np.asarray(torque, dtype=float)
-    top = float(np.max(np.abs(torque))) if torque.size else 0.0
+    if (angle.ndim != 1 or angle.shape != torque.shape or torque.size < 10
+            or not np.all(np.isfinite([angle, torque]))):
+        raise ValueError("Need paired angle and torque samples under load in both directions.")
+    top = float(np.max(np.abs(torque)))
     if rising is None:
         rising = np.gradient(np.convolve(torque, np.ones(5) / 5, mode="same")) > 0
     rising = np.asarray(rising, dtype=bool)
+    if rising.shape != torque.shape:
+        raise ValueError("Each torque sample needs a direction.")
     low, high = band[0] * top, band[1] * top
     slopes, intercepts = [], []
     for sign in (1.0, -1.0):
@@ -320,7 +348,7 @@ def fit_backlash(angle: np.ndarray, torque: np.ndarray, rising: np.ndarray | Non
         side_slopes, side_intercepts = [], []
         for half in (rising, ~rising):
             use = loaded & half
-            if use.sum() < 5:
+            if use.sum() < 5 or np.ptp(torque[use]) == 0:
                 continue
             slope, intercept = np.polyfit(torque[use], angle[use], 1)
             side_slopes.append(slope)
@@ -376,10 +404,12 @@ class ThermalFit:
     def time_to_limit(self, current: float, limit_temp: float, ambient: float | None = None) -> float:
         """Seconds from ``ambient`` to ``limit_temp`` at ``current`` (inf if it never gets there)."""
         ambient = self.start_temp if ambient is None else ambient
+        if ambient >= limit_temp:
+            return 0.0
         rise = self.rise * (current / self.current) ** 2
         if rise <= limit_temp - ambient:
             return math.inf
-        return -self.time_constant * math.log(1.0 - (limit_temp - ambient) / rise)
+        return -self.time_constant * math.log1p(-(limit_temp - ambient) / rise)
 
     def to_dict(self) -> dict:
         return {"test_current_A": self.current, "start_temp_C": self.start_temp, "rise_C": self.rise,
@@ -391,9 +421,13 @@ def fit_thermal(t: np.ndarray, temp: np.ndarray, current: float, sensor: str = "
     """First-order heating curve through the samples (τ by search, start and rise by least squares)."""
     t = np.asarray(t, dtype=float)
     temp = np.asarray(temp, dtype=float)
+    if not math.isfinite(current) or not current:
+        raise ValueError("Need a finite, nonzero heating current.")
+    if t.ndim != 1 or t.shape != temp.shape:
+        raise ValueError("Each temperature needs a sample time.")
     keep = np.isfinite(t) & np.isfinite(temp)
     t, temp = t[keep], temp[keep]
-    if t.size < 10 or t[-1] - t[0] < 20.0:
+    if t.size < 10 or t[-1] - t[0] < 20.0 or np.any(np.diff(t) <= 0):
         raise ValueError("Need at least 20 s of temperature readings.")
     t = t - t[0]
     if float(np.ptp(temp)) < 1.0:

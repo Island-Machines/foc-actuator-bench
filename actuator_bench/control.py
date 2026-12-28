@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import IntEnum
 
+from .backends.base import BackendError, Number
+
 
 class ControlMode(IntEnum):
     VOLTAGE = 0
@@ -64,12 +66,19 @@ class ErrorFlag:
         return f"{self.component}: {self.name}"
 
 
-def decode_flags(component: str, value: int | float | None,
+def unsigned_register(name: str, value: Number) -> int:
+    """Reject corrupt telemetry. Negative Python integers have infinitely many leading one bits."""
+    if not 0 <= value < 2**64 or int(value) != value:
+        raise BackendError(f"invalid {name} register: {value!r}")
+    return int(value)
+
+
+def decode_flags(component: str, value: Number | None,
                  table: dict[int, tuple[str, str]]) -> list[ErrorFlag]:
     """Split an error register into its flags; bits missing from ``table`` are reported too."""
     if not value:
         return []
-    value = int(value)
+    value = unsigned_register(component, value)
     flags: list[ErrorFlag] = []
     remaining = value
     for bit, (name, explanation) in table.items():

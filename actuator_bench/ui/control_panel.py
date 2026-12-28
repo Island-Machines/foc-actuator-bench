@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..control import ControlMode
+from ..control import ControlMode, MotorState, state_label
 from ..settings import ActuatorProfile
 from ..torque import TORQUE_UNITS
 from .widgets import NumberField, fmt, label
@@ -31,6 +31,7 @@ class ControlPanel(QWidget):
         self.profile: ActuatorProfile | None = None
         self.armed = False
         self.armed_mode: ControlMode | None = None
+        self.motor_state: int | None = None
         self.busy = False
         self.connected = False
         self.confirmed_this_session = False
@@ -89,7 +90,7 @@ class ControlPanel(QWidget):
             jog.addWidget(button)
             self.jog_buttons.append(button)
         self.zero_button = QPushButton("Set angle zero here")
-        self.zero_button.clicked.connect(self.worker.zero_angle)
+        self.zero_button.clicked.connect(self._zero_angle)
         jog.addWidget(self.zero_button)
         jog.addStretch(1)
         grid.addWidget(label("Angle target"), 2, 0)
@@ -110,7 +111,8 @@ class ControlPanel(QWidget):
         row.addWidget(self.disarm_button)
         self.state_text = label("", "secondary", wrap=True)
         row.addWidget(self.state_text, 1)
-        root.addLayout(row)
+        # Keep power and status visible when the lower pane needs a scrollbar.
+        root.insertLayout(1, row)
         self.limits_text = label("", "muted", wrap=True)
         root.addWidget(self.limits_text)
         root.addStretch(1)
@@ -141,12 +143,14 @@ class ControlPanel(QWidget):
             field.blockSignals(False)
         self.limits_text.setText(
             f"Limits from Setup: {profile.max_current_a:g} A (≈ {fmt(max_torque)} {profile.unit} at the output), "
-            f"{profile.max_speed_rpm:g} rpm. Torque mode with the output free makes the actuator spin up to the speed limit.")
+            f"{profile.max_speed_rpm:g} rpm. An unloaded motor can overshoot in torque mode. Keep the output restrained.")
 
     def set_connected(self, connected: bool) -> None:
         self.connected = connected
+        self.motor_state = None
         if not connected:
             self.set_armed(False, None)
+        self._show_state()
         self._update_enabled()
 
     def set_busy(self, busy: bool) -> None:
@@ -163,9 +167,28 @@ class ControlPanel(QWidget):
                 button.setChecked(True)
                 button.blockSignals(False)
             self._reset_setpoints()
-        self.state_text.setText("Motor ON" + (f" in {self._mode_name(mode)} mode." if mode is not None else ".")
-                                if armed else "Motor off: torque is still measured (monitoring).")
+        self._show_state()
         self._update_enabled()
+
+    def set_motor_state(self, state: int | None) -> None:
+        if self.motor_state != state:
+            self.motor_state = state
+            self._show_state()
+
+    def _show_state(self) -> None:
+        if self.armed:
+            text = f"Motor ON in {self._mode_name(self.armed_mode)} mode."
+        elif not self.connected:
+            text = "Not connected"
+        elif self.motor_state == MotorState.CLOSED_LOOP:
+            text = "Motor ON. Monitoring an active controller. Use STOP to request motor off."
+        elif self.motor_state == MotorState.IDLE:
+            text = "Motor off (monitoring)."
+        elif self.motor_state in (None, MotorState.UNKNOWN):
+            text = "Motor state unknown"
+        else:
+            text = state_label(self.motor_state)
+        self.state_text.setText(text)
 
     def set_latest_angle(self, angle_deg: float) -> None:
         self.latest_angle = angle_deg
@@ -187,7 +210,7 @@ class ControlPanel(QWidget):
             box.setInformativeText(
                 f"Limits: {self.profile.max_current_a:g} A and {self.profile.max_speed_rpm:g} rpm at the output.\n"
                 "Make sure the actuator is clamped down and nothing is in its way. "
-                "Press STOP or Esc at any time to switch it off.")
+                "Keep a hardware power cutoff within reach. STOP or Esc requests motor off.")
             dont_ask = QCheckBox("Don't ask again until the app restarts")
             box.setCheckBox(dont_ask)
             box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
@@ -217,7 +240,7 @@ class ControlPanel(QWidget):
     def _sync_slider(self, slider: QSlider, field: NumberField) -> None:
         maximum = field.maximum() or 1.0
         slider.blockSignals(True)
-        slider.setValue(int(round(field.value() / maximum * SLIDER_STEPS)))
+        slider.setValue(round(field.value() / maximum * SLIDER_STEPS))
         slider.blockSignals(False)
 
     def _torque_changed(self, value: float) -> None:
@@ -237,6 +260,14 @@ class ControlPanel(QWidget):
     def _jog(self, delta: float) -> None:
         self.angle_field.setValue(self.angle_field.value() + delta)
 
+    def _zero_angle(self) -> None:
+        self.worker.zero_angle()
+        self.latest_angle = 0.0
+        # Changing the displayed origin must not send a position command.
+        self.angle_field.blockSignals(True)
+        self.angle_field.setValue(0.0)
+        self.angle_field.blockSignals(False)
+
     def _update_enabled(self) -> None:
         mode = self.selected_mode()
         can_control = self.connected and not self.busy
@@ -251,4 +282,4 @@ class ControlPanel(QWidget):
             widget.setEnabled(active and mode == ControlMode.VELOCITY)
         for widget in (self.angle_field, *self.jog_buttons):
             widget.setEnabled(active and mode == ControlMode.POSITION)
-        self.zero_button.setEnabled(self.connected)
+        self.zero_button.setEnabled(can_control)

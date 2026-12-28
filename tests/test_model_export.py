@@ -5,9 +5,25 @@ import math
 
 import pytest
 
-from actuator_bench.identification import MotorConstants, corner_speed, zero_torque_speed
-from actuator_bench.model_export import MEASURED, MISSING, SETUP, model_values, record_result, simulation_model
-from actuator_bench.settings import ActuatorProfile, AppSettings, load_settings, save_settings
+from actuator_bench.identification import (
+    MotorConstants,
+    corner_speed,
+    zero_torque_speed,
+)
+from actuator_bench.model_export import (
+    MEASURED,
+    MISSING,
+    SETUP,
+    model_values,
+    record_result,
+    simulation_model,
+)
+from actuator_bench.settings import (
+    ActuatorProfile,
+    AppSettings,
+    load_settings,
+    save_settings,
+)
 
 
 def test_an_unmeasured_actuator_exports_nothing_as_measured():
@@ -112,3 +128,91 @@ def test_two_actuators_on_different_controllers_export_side_by_side(tmp_path):
     assert simulation_model(foc12)["actuator_type"]["no_load_speed"] == pytest.approx(
         12.0 / math.sqrt(3) / motor.flux, rel=1e-5)
     json.dumps(foc_model, allow_nan=False)
+
+
+def test_disabled_calibration_stays_out_of_the_export():
+    profile = measured_profile()
+    profile.use_calibration = False
+    model = simulation_model(profile)
+    values = {v["key"]: v for v in model["values"]}
+    assert values["torque_constant"]["value"] == pytest.approx(profile.torque_model().k_out)
+    assert values["torque_constant"]["source"] == SETUP
+    assert {"torque_constant", "peak_torque"} <= set(model["not_measured"])
+    assert "gearbox_efficiency_from_back_emf" not in model["extra"]
+    assert "Calibration" not in model["actuator_type"]["note"]
+    assert "Setup" in values["continuous_torque"]["note"]
+
+
+def test_thermal_estimate_above_the_drivers_peak_is_identified_without_changing_the_fit():
+    profile = measured_profile()
+    profile.peak_current_a = 15
+    model = simulation_model(profile)
+    assert model["actuator_type"]["continuous_current"] == pytest.approx(15 * math.sqrt(65 / 40), rel=1e-5)
+    assert "exceeds the 15 A peak" in model["actuator_type"]["note"]
+    profile.peak_current_a = 30
+    assert "exceeds" not in simulation_model(profile)["actuator_type"]["note"]
+
+
+def test_gear_ratio_mismatch_is_visible_without_silently_changing_setup():
+    profile = measured_profile()
+    profile.gear_ratio = 9
+    model = simulation_model(profile)
+    value = next(v for v in model["values"] if v["key"] == "gear_ratio")
+    assert "Setup" in value["note"] and "9" in value["note"]
+    assert model["actuator_type"]["gear_ratio"] == 36.02
+    assert profile.gear_ratio == 9
+
+
+def test_driver_temperature_cannot_be_exported_as_a_motor_rating():
+    profile = measured_profile()
+    profile.model_results["thermal"]["sensor"] = "driver"
+    model = simulation_model(profile)
+    assert "continuous_current" not in model["actuator_type"]
+    assert {"continuous_current", "continuous_torque"} <= set(model["not_measured"])
+    assert model["extra"]["thermal"]["sensor"] == "driver"
+    assert "seconds_at_peak_current_from_cold" not in model["extra"]["thermal"]
+
+
+def test_thermal_data_with_no_sensor_label_is_not_a_motor_rating():
+    profile = measured_profile()
+    del profile.model_results["thermal"]["sensor"]
+    model = simulation_model(profile)
+    assert "continuous_current" in model["not_measured"]
+    assert model["extra"]["thermal"]["sensor"] == "unknown"
+
+
+def test_known_setup_resistance_is_not_described_as_zero():
+    profile = measured_profile()
+    profile.model_results["speed"].update(resistance_measured=False, phase_resistance_source="Setup")
+    values = {v.key: v for v in model_values(profile)}
+    assert "0 Ω" not in values["no_load_speed"].note
+    assert "Setup" in values["no_load_speed"].note
+
+
+def test_invalid_or_incomplete_results_are_not_used_in_the_model():
+    profile = ActuatorProfile(model_results={
+        "speed": {"motor": {"flux_Vs_per_rad": 0.0}},
+        "thermal": {"rise_C": 15},
+        "inertia": {"inertia_kgm2": -0.3},
+        "friction": {"coulomb_Nm": -0.2, "viscous_Nms_per_rad": math.nan},
+        "gear_ratio": {"ratio": "broken"},
+        "backlash": {"stiffness_Nm_per_rad": 0.0, "backlash_deg": -1.0},
+    })
+    model = simulation_model(profile)
+    assert model["actuator_type"]["measured"] == []
+    assert "Measured on a bench" not in model["actuator_type"]["note"]
+    assert len(model["not_measured"]) == len(model["values"])
+    json.dumps(model, allow_nan=False)
+
+
+def test_unmeasured_simplefoc_voltage_ratio_is_unknown():
+    model = simulation_model(ActuatorProfile(controller="simplefoc"))
+    assert model["conditions"]["driver_phase_voltage_per_bus_volt"] is None
+
+
+def test_simulation_origin_is_visible_in_the_portable_model_block():
+    profile = ActuatorProfile()
+    record_result(profile, "inertia", {"inertia_kgm2": 0.03, "origin": "simulator"})
+    model = simulation_model(profile)
+    assert "simulator" in model["actuator_type"]["note"].lower()
+    assert "Measured on a bench" not in model["actuator_type"]["note"]

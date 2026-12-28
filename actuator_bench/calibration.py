@@ -50,12 +50,13 @@ class CalibrationFit:
     def lifting_k_out(self) -> float:
         """Output torque per amp while lifting the heaviest weight: what gearbox friction leaves."""
         p = max(self.points, key=lambda p: p.torque_ref_nm)
-        return p.torque_ref_nm / abs(p.iq_up_a - self.offset_a)
+        # The positive sweep may lower the arm. Lifting is the direction
+        # in which friction adds to the effort of supporting the weight.
+        effort = max(abs(p.iq_up_a - self.offset_a), abs(p.iq_down_a - self.offset_a))
+        return p.torque_ref_nm / effort if effort else math.nan
 
     def to_dict(self) -> dict:
-        data = asdict(self)
-        data["points"] = [p.to_dict() for p in self.points]
-        return data
+        return asdict(self)
 
 
 def analyze_sweep(
@@ -73,12 +74,17 @@ def analyze_sweep(
     """Average the current near horizontal while moving up and while moving down.
 
     ``angle_deg`` is the output angle relative to horizontal, ``direction`` the commanded
-    direction (+1 up, -1 down, 0 not sweeping) for each sample.
+    direction (+1 positive, -1 negative, 0 not sweeping) for each sample.
     """
     angle_deg = np.asarray(angle_deg, dtype=float)
     speed_deg_s = np.asarray(speed_deg_s, dtype=float)
     iq = np.asarray(iq, dtype=float)
     direction = np.asarray(direction, dtype=float)
+    if (angle_deg.ndim != 1 or not angle_deg.shape == speed_deg_s.shape == iq.shape == direction.shape
+            or not np.all(np.isfinite([angle_deg, speed_deg_s, iq, direction]))):
+        raise ValueError("Need matching, finite angle, speed, current and direction samples.")
+    if not (math.isfinite(arm_length_m) and arm_length_m > 0 and math.isfinite(mass_kg) and mass_kg >= 0):
+        raise ValueError("Check the arm length and mass.")
     if sweep_speed_deg_s is None:
         moving = np.abs(speed_deg_s[direction != 0])
         sweep_speed_deg_s = float(np.median(moving)) if moving.size else 0.0
@@ -114,6 +120,8 @@ def fit_calibration(points: list[CalibrationPoint]) -> CalibrationFit:
         raise ValueError("Measure at least two different masses (for example 0 kg and 1 kg).")
     torque = np.array([p.torque_ref_nm for p in points])
     current = np.array([p.iq_static_a for p in points])
+    if not np.all(np.isfinite([torque, current])) or np.ptp(torque) <= 1e-9:
+        raise ValueError("Need finite readings at two different reference torques.")
     slope, offset = np.polyfit(torque, current, 1)
     if not math.isfinite(slope) or abs(slope) < 1e-9:
         raise ValueError("The current did not change with the mass; check the setup.")

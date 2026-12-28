@@ -28,6 +28,7 @@ from .widgets import NumberField, form_grid, label, section_title
 class CalibrationPanel(QWidget):
     procedure_name = CalibrationSweep.name
     calibration_saved = Signal(object)  # CalibrationFit
+    start_requested = Signal(object)
 
     def __init__(self, worker, parent=None):
         super().__init__(parent)
@@ -160,9 +161,12 @@ class CalibrationPanel(QWidget):
         self.connected = connected
         self.is_simulator, self.sim_scenario = is_simulator, scenario
         if not connected:
+            self.running = False
             self.horizontal_pos = None
             self.latest_pos = None
             self.horizontal_text.setText("Horizontal: not set.")
+            self._clear_points()
+            self.reset_results()
         if is_simulator and scenario != "lever":
             self.sim_note.setText("Simulator: choose “Arm with a hanging weight” on the Connect page for this test.")
         elif is_simulator:
@@ -196,8 +200,8 @@ class CalibrationPanel(QWidget):
         self.stop_button.setEnabled(self.running)
         self.release_button.setEnabled(self.connected and self.armed and not self.running)
         distinct = {round(p.mass_kg, 6) for p in self.points}
-        self.compute_button.setEnabled(len(distinct) >= 2 and not self.running)
-        self.save_button.setEnabled(self.fit is not None and not self.running)
+        self.compute_button.setEnabled(idle and len(distinct) >= 2)
+        self.save_button.setEnabled(idle and self.fit is not None)
 
     # --- actions ---------------------------------------------------------------------------
     def _hold(self) -> None:
@@ -216,14 +220,14 @@ class CalibrationPanel(QWidget):
             return
         mass = self.mass.value()
         if self.is_simulator and self.sim_scenario == "lever":
-            self.worker.configure_simulator(mass_kg=mass)
+            self.worker.configure_simulator(mass_kg=mass, arm_length_m=self.arm_length.value())
         params = CalibrationSweepParams(mass_kg=mass, arm_length_m=self.arm_length.value(),
                                         horizontal_pos=self.horizontal_pos, amplitude_deg=self.amplitude.value(),
                                         speed_deg_s=self.speed.value(), cycles=int(self.cycles.value()))
         self.running = True
         self.message.setText(f"Measuring {mass:g} kg…")
         self._update_enabled()
-        self.worker.start_procedure(CalibrationSweep(params))
+        self.start_requested.emit(CalibrationSweep(params))
 
     def show_status(self, status: ProcedureStatus) -> None:
         self.running = not status.done
@@ -294,6 +298,11 @@ class CalibrationPanel(QWidget):
         if self.fit is None:
             return
         self.calibration_saved.emit(self.fit)
+
+    def show_saved(self, saved: bool) -> None:
+        if not saved:
+            self.result_text.setText(self.result_text.text() + "<br>▲ Calibration applied for this session only.")
+            return
         self.result_text.setText(self.result_text.text() + f"<br>✔ Saved to the profile on {date.today().isoformat()}. "
                                  "Torque readings now use this calibration.")
 

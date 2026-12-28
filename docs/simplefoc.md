@@ -1,24 +1,29 @@
 # Measuring an actuator on a SimpleFOC board
 
-The app drives any board that runs a [SimpleFOC](https://docs.simplefoc.com) sketch with
+The app works with [SimpleFOC](https://docs.simplefoc.com) sketches that expose their motor through
 **Commander**, SimpleFOC's text command interface, such as the ESP32 FOC driver boards (ESP32-WROOM-32E,
-three half bridges, inline current sensing on two phases). Every measurement works as it does on the
-ODrive: live torque, stall, hold and calibration, and the simulation-model tests.
+three half bridges, inline current sensing on two phases). The available measurements depend
+on the sketch and sensors.
+
+> **Power-up and opening the serial port can move the motor.** Secure the actuator, remove
+> the load, free the output and keep an independent hardware cutoff in reach. The sketch cannot
+> process STOP or run its normal watchdog loop while [sensor alignment](https://docs.simplefoc.com/foc_implementation)
+> is blocking. This includes startup and the **Run motor calibration** command (`BA`).
 
 There are two ways to run the board:
 
 | | Bench firmware (recommended) | Your own SimpleFOC sketch |
 |---|---|---|
 | What to flash | `firmware/simplefoc_bench` from this folder | any sketch with `command.add('M', doMotor, "motor")` |
-| Watchdog (motor off if the app or cable stops) | yes | **no** |
-| Motor off above the speed limit, in the board's control loop | yes | only by the app, at its sample rate |
+| Watchdog for lost communication | enabled by the app when selected | **no** standard Commander watchdog |
+| Overspeed check | in the board loop and the app | only by the app, at its sample rate |
 | Supply voltage (needed for the No-load speed test) | yes (measured, or the value you set) | no |
 | Temperature (needed for the Thermal test) | if a sensor is fitted | no |
 | Re-run the sensor alignment from the app | yes | reset the board instead |
 
-Either way the sketch must control **current** (`motor.torque_controller = TorqueControlType::foc_current`,
-with its current sensors linked): the app measures torque from the current, and refuses to switch on a
-motor that is controlled by voltage.
+The app requires **current control** to switch on the motor. Use `TorqueControlType::foc_current`
+with the current sensors linked. It also accepts `dc_current`, which gives a rougher torque estimate.
+Voltage control and estimated current cannot supply the required measurement.
 
 ## 1. Wire it
 
@@ -38,7 +43,9 @@ motor that is controlled by voltage.
 ## 2. Flash the bench firmware
 
 1. Install the [Arduino IDE](https://www.arduino.cc/en/software) (or arduino-cli), the **esp32** board
-   package (Boards Manager, by Espressif) and the **Simple FOC** library 2.3 or newer (Library Manager).
+   package (Boards Manager, by Espressif) and the **Simple FOC** library (Library Manager).
+   The compile-tested combination is **Simple FOC 2.4.0** and **esp32 3.0.7** for ESP32 Dev
+   Module. The SPI constructor in this sketch requires an API absent in 2.3.4.
 2. Open `firmware/simplefoc_bench/simplefoc_bench.ino`.
 3. Fill in the **CONFIGURE** block at the top:
    - **Pins**: the firmware defaults match the **FOC_ESP32_V1.1 20A board** in
@@ -50,13 +57,15 @@ motor that is controlled by voltage.
      example sketch. The current-sense pins must be on the ESP32's ADC1 (GPIO 32–39).
    - **Current sensing**: the shunt resistance per phase and the amplifier's gain. "R020" printed on a
      shunt means 0.020 Ω; two in parallel make 0.010 Ω. INA240A2 amplifiers have a gain of 50.
-   - **Motor**: pole pairs (a BE4108 has 22 magnets: 11 pole pairs) and the alignment voltage. Start at
-     0.15 V after any driver failure; increase only in small steps after direction and phase wiring are verified.
+   - **Motor**. Check the pole pairs, resistance, KV and alignment voltage. The example uses
+     11 pole pairs and `ALIGN_VOLTAGE = 0.5` V. Verify motor and driver limits independently.
+     After a driver failure, investigate the cause before applying power again.
    - **Mechanical interference**: the firmware applies 10 ms and 5 ms low-pass filters to velocity and q/d current
      feedback to reduce vibration and switching-noise effects without excessive phase lag. Adjust `VELOCITY_FILTER_TF` and
      `CURRENT_FILTER_TF` in the sketch if the mechanism still needs more filtering; larger values add delay.
-     The first 500 ms of velocity telemetry after enabling is held at zero while the encoder estimate settles,
-     preventing a startup sample transient from tripping overspeed protection.
+     The first 500 ms of `BF` velocity readings after enable are held at zero while the estimate
+     settles. This also affects host plots, exported samples and the app's overspeed check.
+     Firmware 1.2 checks the internal velocity from enable onward.
    - **Position control**: the sketch explicitly uses conservative cascaded-loop gains
      (`P_angle.P = 5`, velocity `P = 0.05`, `I = 0`, `D = 0`) instead of relying on library defaults.
      The velocity integrator is initially disabled to prevent persistent current saturation while tuning.
@@ -64,9 +73,15 @@ motor that is controlled by voltage.
    - **Sensor**: uncomment the one you have and set its pins.
      The AS5047P is configured for a conservative 1 MHz SPI clock to improve noise
      tolerance; increase `SENSOR_SPI_CLOCK_HZ` only after stable operation is confirmed.
-   - **Supply voltage**, and the optional supply-voltage divider and temperature sensors.
-   - Then set `BOARD_PINS_CHECKED` to 1. Until then the sketch refuses to compile, so it can't run
-     with wrong pins.
+   - **Supply and sensors**. Without a voltage sensor the sketch reports the configured
+     `SUPPLY_VOLTAGE`. Bus voltage and both temperature inputs are disabled by default.
+     For a measured bus, verify the physical divider and input ratings across the entire operating
+     and fault range. Both trip points must fit inside the [classic ESP32 ADC measurement range](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/adc.html)
+     at 11 dB attenuation (150–3100 mV). The placeholder 11:1 divider would put 38 V at about
+     3455 mV on the pin. Enabling that combination fails compilation. Check the hardware
+     separately, including the thermistor type, divider and ADC pin assignments.
+   - Set `BOARD_PINS_CHECKED` to 1 **only after verification**. The default 0 blocks compilation.
+     Setting it to 1 acknowledges your review. It cannot verify the wiring.
 4. Choose the board **ESP32 Dev Module**, the adapter's port, and upload. To flash, most ESP32 boards
    need GPIO0 held low while they reset (a BOOT button, a jumper, or an adapter that does it through
    DTR/RTS): follow the board's own instructions.
@@ -98,7 +113,7 @@ simulation model stay separate from your other actuators:
 | Phase resistance / inductance | from the datasheet if you have them (the No-load speed test uses them) |
 | Gear ratio | your actuator's (1 for direct drive) |
 | Max motor current | at most the firmware's limit, shown on the Connect page |
-| Max output speed | for the No-load speed test, about 1.5 × the speed you expect |
+| Max output speed | within the verified limits of the motor, gearbox, fixture and controller |
 
 On **Connect**, choose **USB serial (Commander)**, the adapter's port (marked CP210x, CH340, FTDI…) and
 the baud rate (115200 for the bench firmware), then **Connect**. The checklist shows what the board
@@ -113,17 +128,28 @@ On **Overview and export**, export each profile's model (one JSON file each).
 
 ## What differs from the ODrive
 
-- **Speed in torque mode.** SimpleFOC doesn't limit the speed in torque mode. The bench firmware
-  switches the motor off above 1.2 × the speed limit; with a plain sketch only the app does, a sample at
-  a time, so an unloaded motor can overshoot. Keep the output loaded or blocked in torque mode.
+- **Speed in torque mode.** Restrain the output. The app requests a `BO` trip at 1.2 × the
+  motor speed limit plus 0.1 motor turns/s, converted to rad/s. Firmware 1.2 trips after 61
+  consecutive loop readings above the threshold. The delay depends on loop rate. The host
+  checks two consecutive samples and is the only check on a plain Commander sketch.
+- **Watchdog.** The app sets `BW` when enabled in Setup and feeds it with `BK`. In firmware
+  1.2, reading telemetry no longer renews the timeout. The worker can keep feeding it even
+  when the GUI is unresponsive. On disconnect the app tries to restore the original limits,
+  mode, trip and timeout. It restores the decimal setting when known and returns Commander
+  to user-friendly output (`@2`).
+- **Alignment.** Firmware 1.2 permits `BA` only while disabled, with the driver and current
+  sensing initialized and no unrelated faults. It rejects Commander's direct alignment,
+  characterization and automatic tuning commands (`MFR`, `MFP`, `MFC`). The app requires
+  a `BA1` reply to confirm a fresh alignment. A board can already report ready before the request.
 - **Top speed.** SimpleFOC applies at most its `voltage_limit` per phase, and space-vector modulation
   gives at most 1/√3 of the supply (sine modulation 1/2). The No-load speed test records both, and the
   export works the speeds out for your robot's battery voltage from them.
 - **Motor constants.** The ODrive measures phase resistance and inductance in its motor calibration;
   SimpleFOC only knows them if the sketch sets them. Enter them in Setup otherwise.
 - **Current range.** The current sensors read about ±1.65 V ÷ (shunt × gain): ±3.3 A with 0.01 Ω and a
-  gain of 50. The bench firmware never lets the app ask for more than 90 % of that, whatever the board's
-  power rating.
+  gain of 50. The firmware caps the requested current at the lower of `HARD_CURRENT_LIMIT`
+  and 90% of this nominal range (**2.97 A with the example settings**). Check the actual
+  sensor, ADC and power-stage limits independently.
 
 ## Troubleshooting
 
@@ -135,5 +161,6 @@ On **Overview and export**, export each profile's model (one JSON file each).
 | "controls the motor by voltage" | Use the bench firmware, or set `foc_current` and link the current sensors in your sketch. |
 | Motor start-up failed | Free the output, check the sensor and phase wiring, then **Run motor calibration** on the Connect page (bench firmware) or reset the board. |
 | Torque reads far too high or low | Check the shunt value and amplifier gain in the firmware, then do the weight calibration. |
-| `WATCHDOG_EXPIRED` | The app stopped talking to the board (cable, sleep, freeze). Clear errors and continue. |
-| `OVERSPEED` | The output turned faster than 1.2 × the speed limit: lower the torque or raise Max output speed. |
+| `WATCHDOG_EXPIRED` | Check USB, sleep and worker responsiveness. Resolve the interruption before clearing errors. |
+| `OVERSPEED` | Check the fixture, load, encoder and requested torque before another run. |
+| `INVALID_FEEDBACK` | Check configured ADC inputs for saturation, open or shorted sensors, and invalid control-loop values. Resolve the fault before clearing it while the motor is off. |

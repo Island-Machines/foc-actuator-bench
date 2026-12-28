@@ -15,14 +15,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..procedures import HoldTest, HoldTestParams, ProcedureStatus, StallTest, StallTestParams
+from ..procedures import (
+    HoldTest,
+    HoldTestParams,
+    ProcedureStatus,
+    StallTest,
+    StallTestParams,
+)
 from ..settings import ActuatorProfile
 from ..torque import TORQUE_UNITS
 from .widgets import NumberField, StatTile, fixed, fmt, form_grid, label
 
 
 class _TestPanel(QWidget):
-    open_folder = Signal()
+    start_requested = Signal(object)
     procedure_name = ""
 
     def __init__(self, worker, parent=None):
@@ -59,10 +65,6 @@ class _TestPanel(QWidget):
     def factor(self) -> float:
         return TORQUE_UNITS[self.profile.unit] if self.profile else 1.0
 
-    @property
-    def unit(self) -> str:
-        return self.profile.unit if self.profile else "N·m"
-
     def max_torque(self) -> float:
         """Largest output torque allowed by the current limit, in display units."""
         if not self.profile:
@@ -70,11 +72,33 @@ class _TestPanel(QWidget):
         model = self.profile.torque_model()
         return model.max_output_torque(self.profile.max_current_a) * self.factor
 
-    def set_profile(self, profile: ActuatorProfile) -> None:
+    def _set_profile(self, profile: ActuatorProfile) -> None:
+        if self.profile and (self.profile.name != profile.name or self.profile.unit != profile.unit
+                             or self.profile.torque_model() != profile.torque_model()):
+            for tile in self.findChildren(StatTile):
+                tile.set("—")
+            self.phase.clear()
+            self.message.clear()
+            self.progress.setValue(0)
         self.profile = profile
+
+    def _set_torque_entry(self, profile: ActuatorProfile, field: NumberField, default_fraction: float) -> None:
+        # Capture the physical value before Qt clamps it to a new maximum or we change its units.
+        previous = field.value() / self.factor if self.profile and self.profile.name == profile.name else None
+        self._set_profile(profile)
+        maximum = self.max_torque()
+        field.setSuffix(f" {profile.unit}")
+        field.setMaximum(maximum)
+        if previous is None or previous * self.factor > maximum:
+            field.setValue(maximum * default_fraction)
+        else:
+            field.setValue(previous * self.factor)
+        self.max_info.setText(f"max {fmt(maximum)} {profile.unit} with your {profile.max_current_a:g} A limit")
 
     def set_connected(self, connected: bool) -> None:
         self.connected = connected
+        if not connected:
+            self.running = False
         self._update_enabled()
 
     def set_busy(self, busy: bool) -> None:
@@ -82,7 +106,7 @@ class _TestPanel(QWidget):
         self._update_enabled()
 
     def _update_enabled(self) -> None:
-        self.start_button.setEnabled(self.connected and not self.busy)
+        self.start_button.setEnabled(self.connected and not self.busy and not self.running)
         self.stop_button.setEnabled(self.running)
 
     def _start(self) -> None:
@@ -98,7 +122,7 @@ class _TestPanel(QWidget):
             if status.result:
                 self.show_result(status.result)
         else:
-            self.message.setText("Running… press STOP (Esc) to switch the motor off immediately.")
+            self.message.setText("Running… press STOP (Esc) to request motor off.")
         self._update_enabled()
 
     def show_result(self, result: dict) -> None:
@@ -117,9 +141,9 @@ class StallTestPanel(_TestPanel):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
         root.addWidget(label(
-            "<b>Peak (stall) torque.</b> 1. Press the arm firmly against a solid object (bench, clamp, stop) in the "
-            "direction you test. 2. Enter a target torque. 3. Start: the torque ramps up, holds, then releases. "
-            "The test stops by itself if the arm moves, so it only measures a real stall. Keep hands clear.",
+            "<b>Peak (stall) torque.</b> Secure the arm against a rigid stop in the test direction. "
+            "Enter a target torque and keep hands clear. The motor ramps up, holds, then releases. "
+            "The app requests a stop if movement exceeds the angle below.",
             "secondary", wrap=True))
         grid = form_grid()
         self.target = NumberField(0.001, 1000, 1.0, decimals=3, step=0.1, suffix="N·m")
@@ -158,13 +182,7 @@ class StallTestPanel(_TestPanel):
         self._update_enabled()
 
     def set_profile(self, profile: ActuatorProfile) -> None:
-        super().set_profile(profile)
-        maximum = self.max_torque()
-        self.target.setSuffix(f" {profile.unit}")
-        self.target.setMaximum(maximum)
-        if self.target.value() > maximum:
-            self.target.setValue(maximum * 0.5)
-        self.max_info.setText(f"max {fmt(maximum)} {profile.unit} with your {profile.max_current_a:g} A limit")
+        self._set_torque_entry(profile, self.target, 0.5)
         for tile in (self.r_peak, self.r_hold):
             tile.set_unit(profile.unit)
 
@@ -176,7 +194,7 @@ class StallTestPanel(_TestPanel):
             tile.set("—")
         self.running = True
         self._update_enabled()
-        self.worker.start_procedure(StallTest(params))
+        self.start_requested.emit(StallTest(params))
 
     def show_result(self, r: dict) -> None:
         f = self.factor
@@ -228,13 +246,7 @@ class HoldTestPanel(_TestPanel):
         self._update_enabled()
 
     def set_profile(self, profile: ActuatorProfile) -> None:
-        super().set_profile(profile)
-        maximum = self.max_torque()
-        self.limit.setSuffix(f" {profile.unit}")
-        self.limit.setMaximum(maximum)
-        if self.limit.value() >= maximum or self.limit.value() == 1.0:
-            self.limit.setValue(maximum * 0.8)
-        self.max_info.setText(f"max {fmt(maximum)} {profile.unit} with your {profile.max_current_a:g} A limit")
+        self._set_torque_entry(profile, self.limit, 0.8)
         for tile in (self.r_peak, self.r_steady, self.r_rms):
             tile.set_unit(profile.unit)
 
@@ -245,7 +257,7 @@ class HoldTestPanel(_TestPanel):
             tile.set("—")
         self.running = True
         self._update_enabled()
-        self.worker.start_procedure(HoldTest(params))
+        self.start_requested.emit(HoldTest(params))
 
     def show_result(self, r: dict) -> None:
         f = self.factor

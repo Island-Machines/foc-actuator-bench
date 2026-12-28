@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 from functools import reduce
+from importlib.metadata import PackageNotFoundError, version
+from numbers import Integral, Real
 
 from .base import Backend, BackendError, ConnectionLost, PropertyUnavailable
 
@@ -16,10 +18,6 @@ log = logging.getLogger(__name__)
 
 def odrive_library_version() -> str | None:
     """Installed version of the official library, or None if it isn't installed."""
-    try:
-        from importlib.metadata import PackageNotFoundError, version
-    except ImportError:  # pragma: no cover
-        return None
     try:
         return version("odrive")
     except PackageNotFoundError:
@@ -82,6 +80,8 @@ class NativeBackend(Backend):
             parent = reduce(getattr, parents, self._dev)
         except AttributeError as exc:
             raise PropertyUnavailable(path, "not in this firmware") from exc
+        except Exception as exc:
+            raise self._translate(exc) from exc
         self._parents[path] = (parent, name)
         return parent, name
 
@@ -110,6 +110,8 @@ class NativeBackend(Backend):
             func = getattr(parent, name)
         except AttributeError as exc:
             raise PropertyUnavailable(path, "function not in this firmware") from exc
+        except Exception as exc:
+            raise self._translate(exc) from exc
         try:
             func()
         except Exception as exc:
@@ -120,7 +122,9 @@ class NativeBackend(Backend):
             return {}
         try:
             return {"serial": f"{int(self._dev.serial_number):012X}"}
-        except Exception:
+        except Exception as exc:
+            if _looks_like_disconnect(exc):
+                raise self._translate(exc) from exc
             return {}
 
     @staticmethod
@@ -131,11 +135,9 @@ class NativeBackend(Backend):
 
 
 def _to_number(value, path: str):
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, int):
+    if isinstance(value, Integral):
         return int(value)  # also turns IntEnum into a plain int
-    if isinstance(value, float):
+    if isinstance(value, Real):
         return float(value)
     try:
         return int(value)  # enums from the library

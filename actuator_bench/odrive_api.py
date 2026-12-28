@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 from enum import IntEnum
 
+from .backends.base import Number
+
 # ControlMode, ErrorFlag and state_label are shared by every controller; imported here so the
 # ODrive code finds everything in one place.
 from .control import ControlMode, ErrorFlag, decode_flags, state_label  # noqa: F401
@@ -135,7 +137,8 @@ ENCODER_ERRORS = {
 }
 
 CONTROLLER_ERRORS = {
-    0x1: ("OVERSPEED", "The motor exceeded the speed limit (vel_limit x tolerance), e.g. the arm slipped or broke free. Lower the torque or raise the speed limit."),
+    0x1: ("OVERSPEED", ("The motor exceeded the speed limit (vel_limit × tolerance). Check for a slipped or broken "
+                       "restraint and verify the load, speed settings and torque before trying again.")),
     0x2: ("INVALID_INPUT_MODE", "Invalid input mode."),
     0x4: ("UNSTABLE_GAIN", "Controller gains are unstable."),
     0x8: ("INVALID_MIRROR_AXIS", "Invalid mirror axis."),
@@ -154,7 +157,7 @@ ERROR_TABLES = {
 }
 
 
-def decode_errors(component: str, value: int | float | None) -> list[ErrorFlag]:
+def decode_errors(component: str, value: Number | None) -> list[ErrorFlag]:
     """Split an ODrive error register into its individual flags (unknown bits are reported too)."""
     return decode_flags(component, value, ERROR_TABLES[component])
 

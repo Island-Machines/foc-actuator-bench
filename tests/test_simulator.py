@@ -1,5 +1,7 @@
 """The simulated ODrive behaves like firmware 0.5.x where the app depends on it."""
 
+import math
+
 import pytest
 
 from actuator_bench.backends.simulator import ManualClock, SimActuator, SimulatedODrive
@@ -137,6 +139,25 @@ def test_back_emf_caps_the_speed_at_the_no_load_speed():
     assert sim.read("axis0.motor.current_control.Iq_setpoint") > 3 * sim.read("axis0.motor.current_control.Iq_measured")
 
 
+@pytest.mark.parametrize("ratio, kv, step", [(100, 50, .005), (9, 20, .001), (1, 10, .001), (9, 30, .001)])
+@pytest.mark.parametrize("amps", [-4, 4])
+def test_voltage_saturation_cannot_reverse_or_accelerate_a_free_motor_past_no_load(ratio, kv, step, amps):
+    clock = ManualClock()
+    a = SimActuator(scenario="free", gear_ratio=ratio, kv=kv, supply_resistance=0,
+                    coulomb_friction=0, viscous_friction=0)
+    sim = SimulatedODrive(a, clock=clock, step_s=step)
+    arm_torque_mode(sim, amps * a.kt_nominal, limiter=False)
+    no_load = sim.max_phase_voltage(a.supply_voltage) / (2 * math.pi * a.flux)
+    direction = math.copysign(1, amps)
+    for _ in range(100):
+        clock.advance(.005)
+        assert sim.read("axis0.current_state") == AxisState.CLOSED_LOOP_CONTROL
+        assert -1e-8 <= direction * sim.axes[0].vel <= no_load + 1e-8
+        assert -1e-8 <= direction * sim.axes[0].iq <= abs(amps) + 1e-8
+    assert direction * sim.axes[0].vel == pytest.approx(no_load, rel=1e-4)
+    assert sim.axes[0].iq == pytest.approx(0, abs=1e-5)
+
+
 def test_clamped_output_shows_backlash_then_stiffness():
     sim, clock = make(backlash_deg=0.4, gear_stiffness=1000.0)
     angles = {}
@@ -149,8 +170,23 @@ def test_clamped_output_shows_backlash_then_stiffness():
     assert angles[0.3] - angles[-0.3] == pytest.approx(0.4 + 2 * twist_deg, abs=0.03)
 
 
+@pytest.mark.parametrize("ratio, step_s", [(1, .001), (1, .005), (.25, .001), (9, .001)])
+def test_locked_gearbox_settles_at_spring_equilibrium_for_both_directions(ratio, step_s):
+    clock = ManualClock()
+    a = SimActuator(gear_ratio=ratio, scenario="locked", coulomb_friction=0)
+    sim = SimulatedODrive(a, clock=clock, step_s=step_s)
+    for torque in (0.2, -0.2):
+        arm_torque_mode(sim, torque, limiter=False)
+        run(sim, clock, .5)
+        assert sim.read("axis0.current_state") == AxisState.CLOSED_LOOP_CONTROL
+        output = torque * a.true_k_out / a.kt_nominal
+        equilibrium = math.copysign(math.radians(a.backlash_deg) / 2, output) + output / a.gear_stiffness
+        assert sim.axes[0].pos * 2 * math.pi / ratio == pytest.approx(equilibrium, abs=1e-6)
+        assert sim.axes[0].vel == pytest.approx(0, abs=1e-5)
+
+
 def test_output_can_be_turned_by_hand_while_the_motor_is_off():
-    sim, clock = make(scenario="free")
+    sim, _clock = make(scenario="free")
     sim.turn_output_by_hand(2.0)
     assert sim.read("axis0.encoder.pos_estimate") == pytest.approx(2.0 * 9)
     assert sim.read("axis0.motor.config.phase_resistance") == pytest.approx(0.06)

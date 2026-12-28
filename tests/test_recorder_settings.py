@@ -4,9 +4,19 @@ import math
 import numpy as np
 import pytest
 
-from actuator_bench.recorder import COLUMNS, CsvRecorder, read_recording, save_test_result
+from actuator_bench.recorder import (
+    COLUMNS,
+    CsvRecorder,
+    read_recording,
+    save_test_result,
+)
 from actuator_bench.samples import SAMPLE_FIELDS, SampleBatch
-from actuator_bench.settings import ActuatorProfile, AppSettings, load_settings, save_settings
+from actuator_bench.settings import (
+    ActuatorProfile,
+    AppSettings,
+    load_settings,
+    save_settings,
+)
 
 
 def make_batch(n=5):
@@ -88,3 +98,95 @@ def test_settings_from_before_the_rename_are_taken_over(tmp_path, monkeypatch, o
     assert loaded.current_profile == "Knee"
     assert loaded.data_path == tmp_path / "Documents" / old_name
     assert loaded.profile("Knee").controller == "odrive"  # profiles from before 0.3 were all on an ODrive
+
+
+def test_same_second_does_not_merge_results_or_replace_recordings(tmp_path, monkeypatch):
+    from actuator_bench import recorder
+
+    monkeypatch.setattr(recorder, "timestamp", lambda: "now")
+    first = save_test_result(tmp_path, "hold", {"peak": 1}, {})
+    second = save_test_result(tmp_path, "hold", {"peak": 2}, {})
+    assert first != second
+    assert json.loads((first / "summary.json").read_text())["result"]["peak"] == 1
+    recordings = []
+    for run in (1, 2):
+        rec = CsvRecorder(tmp_path / "now_recording.csv", {"run": run}, unique=True)
+        rec.write(make_batch())
+        rec.close()
+        recordings.append(rec.path)
+    assert recordings[0] != recordings[1]
+    assert read_recording(recordings[0])[0]["run"] == "1"
+
+
+def test_csv_keeps_metadata_on_one_line_and_blanks_invalid_values(tmp_path):
+    rec = CsvRecorder(tmp_path / "run.csv", {"device": "one\ntwo"})
+    samples = make_batch()
+    samples["vbus"][0] = math.inf
+    rec.write(samples)
+    rec.close()
+    metadata, header, rows = read_recording(rec.path)
+    assert metadata["device"] == "one two"
+    assert len(rows) == 5
+    assert rows[0][header.index("bus_voltage_V")] == ""
+
+
+def test_unaligned_test_series_preserve_tail(tmp_path):
+    folder = save_test_result(tmp_path, "test", {"series": {"t": [1, 2], "iq": [1]}}, {})
+    assert (folder / "data.csv").read_text().splitlines() == ["t,iq", "1,1", "2,"]
+
+
+@pytest.mark.parametrize("malformed", ["[]", "null", '"bad"', '{"profiles": null}'])
+def test_wrong_settings_shape_keeps_previous_backup(tmp_path, malformed):
+    path = tmp_path / "settings.json"
+    previous = tmp_path / "settings.broken.json"
+    previous.write_text("previous")
+    path.write_text(malformed)
+    loaded = load_settings(path)
+    assert loaded.profile().name == "My actuator"
+    assert previous.read_text() == "previous"
+    assert any(p.read_text() == malformed for p in tmp_path.glob("settings.broken*.json"))
+
+
+def test_bad_setting_or_profile_does_not_discard_usable_profiles(tmp_path):
+    path = tmp_path / "settings.json"
+    data = {"profiles": [{"name": "wrong", "gear_ratio": "unknown"}, {"name": "ankle", "gear_ratio": 6},
+                         {"name": "bad unit", "unit": "A"}, {"name": "bad number", "max_current_a": math.inf}],
+            "current_profile": "wrong", "sample_rate_hz": 0, "watchdog_enabled": "False", "serial_baud": None,
+            "data_dir": "saved"}
+    path.write_text(json.dumps(data))
+    loaded = load_settings(path)
+    assert loaded.profile().name == loaded.current_profile == "ankle"
+    assert len(loaded.profiles) == 1
+    assert loaded.data_dir == "saved"
+    assert loaded.sample_rate_hz > 0 and loaded.serial_baud > 0 and loaded.watchdog_enabled is True
+    assert (tmp_path / "settings.broken.json").exists()
+
+
+def test_controller_letter_and_numeric_settings_are_validated():
+    assert "motor_letter" in ActuatorProfile(controller="simplefoc", motor_letter="µ").validate()
+    assert "max_current_a" in ActuatorProfile(max_current_a=math.inf).validate()
+    assert "calibration_k_out" in ActuatorProfile(calibration_k_out=math.nan).validate()
+
+
+def test_nonfinite_legacy_details_do_not_prevent_future_profile_saves(tmp_path):
+    path = tmp_path / "settings.json"
+    original = json.dumps({"profiles": [{"name": "knee", "model_results": {
+        "friction": {"coulomb_Nm": 0.25, "fit": [math.nan, math.inf]}},
+        "calibration_details": {"error": -math.inf}}]})
+    path.write_text(original)
+    loaded = load_settings(path)
+    save_settings(loaded, path)
+    assert (tmp_path / "settings.broken.json").read_text() == original
+    profile = load_settings(path).profile()
+    assert profile.name == "knee"
+    assert profile.model_results["friction"] == {"coulomb_Nm": 0.25, "fit": [None, None]}
+    assert profile.calibration_details["error"] is None
+
+
+def test_huge_number_in_one_profile_keeps_other_settings(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"profiles": [{"name": "ok"}, {"name": "bad", "max_current_a": 10**500}],
+                                "data_dir": "keep"}))
+    loaded = load_settings(path)
+    assert [p.name for p in loaded.profiles] == ["ok"]
+    assert loaded.data_dir == "keep"

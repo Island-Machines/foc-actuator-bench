@@ -51,9 +51,9 @@ class SetupPage(QWidget):
 
         root.addWidget(label("Enter your actuator's values", "pageTitle", size=22, weight=QFont.DemiBold))
         root.addWidget(label(
-            "The controller measures motor current; these values turn that current into torque and set the "
-            "safety limits for every test. Keep one profile per actuator: each keeps its own calibration and "
-            "simulation model. You can come back and change them at any time.", "secondary", wrap=True))
+            "These settings convert measured current to torque and limit the commands sent to the controller. "
+            "Use a separate profile for each actuator and for simulator runs. Each stores its own calibration "
+            "and test results.", "secondary", wrap=True))
 
         root.addLayout(self._profile_row())
 
@@ -65,9 +65,9 @@ class SetupPage(QWidget):
         right.setSpacing(14)
         left.addWidget(self._controller_card())
         left.addWidget(self._motor_card())
-        left.addWidget(self._gearbox_card())
         left.addStretch(1)
         right.addWidget(self._limits_card())
+        right.addWidget(self._gearbox_card())
         right.addWidget(self._display_card())
         right.addWidget(self._calibration_card())
         right.addStretch(1)
@@ -76,6 +76,7 @@ class SetupPage(QWidget):
         root.addLayout(columns)
 
         footer = QHBoxLayout()
+        footer.setContentsMargins(24, 4, 24, 8)
         self.summary = label("", "secondary", wrap=True)
         footer.addWidget(self.summary, 1)
         self.next_button = QPushButton("Next: Connect  →")
@@ -83,7 +84,7 @@ class SetupPage(QWidget):
         self.next_button.setMinimumHeight(36)
         self.next_button.clicked.connect(self._finish)
         footer.addWidget(self.next_button)
-        root.addLayout(footer)
+        outer.addLayout(footer)
 
         self.load_profile(settings.profile())
 
@@ -96,6 +97,7 @@ class SetupPage(QWidget):
         self.profile_combo.currentTextChanged.connect(self._profile_selected)
         row.addWidget(self.profile_combo)
         new_button = QPushButton("Save as new profile…")
+        new_button.setToolTip("Copy the setup values without the previous actuator's measurements.")
         new_button.clicked.connect(self._save_as_new)
         row.addWidget(new_button)
         self.delete_button = QPushButton("Delete profile")
@@ -126,7 +128,7 @@ class SetupPage(QWidget):
         grid.addWidget(self.kv, 1, 1)
         grid.addWidget(self._error_label("kv"), 2, 1, 1, 3)
         grid.addWidget(self.kt_radio, 3, 0, 1, 2)
-        self.kt = NumberField(0.0001, 100, 0.0827, decimals=4, step=0.001, suffix="N·m/A")
+        self.kt = NumberField(0.0001, 100, 0.0827, decimals=6, step=0.001, suffix="N·m/A")
         grid.addWidget(label("Torque constant"), 4, 0)
         grid.addWidget(self.kt, 4, 1)
         grid.addWidget(self._error_label("kt"), 5, 1, 1, 3)
@@ -231,7 +233,8 @@ class SetupPage(QWidget):
         grid.addWidget(self.speed_info, 2, 2, 1, 2)
         grid.addWidget(self._error_label("max_speed_rpm"), 3, 1, 1, 3)
         layout.addLayout(grid)
-        layout.addWidget(label("Every test stays inside these limits. The controller's own current limit still applies on top.",
+        layout.addWidget(label("These are command limits. Measured speed and current can overshoot. "
+                               "The controller's current limit also applies.",
                                "muted", wrap=True))
         self.max_current.valueChanged.connect(self._changed)
         self.max_speed.valueChanged.connect(self._changed)
@@ -323,7 +326,7 @@ class SetupPage(QWidget):
         p.kt = self.kt.value()
         p.gear_ratio = self.gear.value()
         p.efficiency_pct = self.efficiency.value()
-        p.pole_pairs = int(round(self.pole_pairs.value()))
+        p.pole_pairs = round(self.pole_pairs.value())
         p.phase_resistance_ohm = self.resistance.value()
         p.phase_inductance_uh = self.inductance.value()
         p.controller = self.controller.currentData()
@@ -345,9 +348,17 @@ class SetupPage(QWidget):
             return
         profile = self.current_profile()
         profile.name = name
+        if profile.validate():
+            QMessageBox.warning(self, "Check Setup", "Fix the highlighted values before saving the profile.")
+            return
+        profile.calibration_k_out = None
+        profile.calibration_date = ""
+        profile.calibration_details = {}
+        profile.model_results = {}
         self.settings.upsert_profile(profile)
         self._profile = copy.deepcopy(profile)
         self._refresh_profiles()
+        self._changed()
 
     def _delete_profile(self) -> None:
         name = self.profile_combo.currentText()
@@ -422,8 +433,9 @@ class SetupPage(QWidget):
         self.current_info.setText(f"≈ {fmt(model.max_output_torque(profile.max_current_a) * factor)} {unit} at the output")
         self.speed_info.setText(f"motor {profile.limits().max_motor_speed:.3g} turns/s")
         if profile.has_calibration:
+            source = "Simulator calibration" if profile.calibration_details.get("origin") == "simulator" else "Calibrated"
             self.calibration_text.setText(
-                f"Calibrated {profile.calibration_date}: {profile.calibration_k_out:.4f} N·m per amp at the output "
+                f"{source} {profile.calibration_date}: {profile.calibration_k_out:.4f} N·m per amp at the output "
                 f"(nominal value {kt * profile.gear_ratio * profile.efficiency_pct / 100:.4f}).")
             self.use_calibration.setVisible(True)
             self.clear_calibration.setVisible(True)

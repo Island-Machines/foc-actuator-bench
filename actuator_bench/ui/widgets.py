@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import ClassVar
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
@@ -117,7 +118,7 @@ class HeroReadout(QWidget):
 class StatusPill(QLabel):
     """State shown as icon + text on a tinted background (never color alone)."""
 
-    STYLES = {
+    STYLES: ClassVar[dict[str, tuple[str, str, str]]] = {
         "neutral": ("#efeee9", theme.INK_SECONDARY, "●"),
         "good": ("#e3f4e3", theme.SUCCESS_TEXT, "●"),
         "warning": ("#fdf1d6", "#7a5200", "▲"),
@@ -202,13 +203,6 @@ def form_grid() -> QGridLayout:
     grid.setVerticalSpacing(8)
     grid.setColumnStretch(3, 1)
     return grid
-
-
-def hline() -> QFrame:
-    line = QFrame()
-    line.setFrameShape(QFrame.HLine)
-    line.setStyleSheet(f"color: {theme.BORDER}; background: {theme.BORDER}; max-height: 1px;")
-    return line
 
 
 def scrollable(widget: QWidget) -> QScrollArea:
