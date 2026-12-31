@@ -528,7 +528,7 @@ class MainWindow(QMainWindow):
                           f"<b>{APP_NAME} {__version__}</b><br>Measures the torque of an actuator from the motor "
                           "current, driven by an ODrive V3.6 (firmware 0.5.x) or a SimpleFOC board.<br><br>"
                           "Torque = Kt × current × gear ratio × efficiency, or the weight calibration.<br>"
-                          f"Python {sys.version.split()[0]} · MIT licence")
+                          f"Python {sys.version.split()[0]} · AGPL-3.0 · © 2026 Island Machines")
 
     def closeEvent(self, event) -> None:
         if self._closing:

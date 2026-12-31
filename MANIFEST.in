@@ -1,3 +1,4 @@
+include LICENSE COMMERCIAL-LICENSE.md CLA.md CONTRIBUTING.md
 include requirements.txt start_linux.sh start_mac.command start_windows.bat
 include scripts/prepare_env.py
 recursive-include tests *.py

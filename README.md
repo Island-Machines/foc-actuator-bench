@@ -353,10 +353,12 @@ To add another controller, implement `MotorController` (device.py) in `controlle
 
 ## License
 
-MIT. See [LICENSE](LICENSE). ODrive is a trademark of ODrive Robotics; this project isn't affiliated
-with them, nor with the SimpleFOC project.
+Copyright (c) 2026 Island Machines.
 
-If you distribute your own build, please identify the publisher. You can credit Island Machines™
-without suggesting we tested or endorsed your version. Our
-[brand guidelines](https://github.com/Island-Machines/.github/blob/main/profile/README.md#brand-use)
-leave the MIT license unchanged.
+FOC Actuator Bench is licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** — see [LICENSE](LICENSE). Commercial dual licensing is available for organizations that require commercial use without AGPL-3.0 copyleft obligations — see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) or contact **hello@islandmachines.dev**.
+
+Contributions are governed by [CLA.md](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
+ODrive is a trademark of ODrive Robotics; this project isn't affiliated with them, nor with the SimpleFOC project.
+
+If you distribute your own build, please identify the publisher. You can credit Island Machines™ without suggesting we tested or endorsed your version. See our [brand guidelines](https://github.com/Island-Machines/.github/blob/main/profile/README.md#brand-use).
